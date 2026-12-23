@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Checks that every import of libunity.so/libil2cpp.so (docs/imports/*.txt)
+"""Checks that every import of the game libraries (docs/imports/*.txt)
 has an entry in the loader's import tables (source/dynlib.c,
 source/na_dynlib.c, source/na_android.h).
 
@@ -21,7 +21,7 @@ for t in tables:
         have |= set(re.findall(r'\{\s*"([A-Za-z_0-9]+)"\s*,', f.read()))
 
 missing_any = False
-for lib in ("libunity", "libil2cpp"):
+for lib in ("libunity", "libil2cpp", "libxlua"):
     with open(os.path.join(root, "docs/imports", lib + ".txt")) as f:
         imports = [l.strip() for l in f if l.strip()]
     missing = [s for s in imports if s not in have]

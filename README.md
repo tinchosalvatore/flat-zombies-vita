@@ -1,90 +1,96 @@
-# Ninja Arashi – PS Vita Port (Loader)
+# Flat Zombies para PS Vita (loader)
 
-Ein Loader, der die originalen Android-Bibliotheken von *Ninja Arashi*
-(Unity 6, IL2CPP, armeabi-v7a) auf der PS Vita ausführt. Android, Java und
-OpenGL ES 3.0 werden nachgebildet; das Spiel selbst ist nicht enthalten.
+Loader para correr en PS Vita la versión Android de *Flat Zombies: Cleanup & Defense* 2.0.8
+(Unity 6000.2.7f2, IL2CPP). Uso personal. **Este repositorio y el VPK no traen el juego**: los
+datos salen de tu propia APK.
 
-**Stand:** spielbar auf echter Hardware: Titel, Zwischensequenz, Tutorial und
-Level laufen mit korrekter Grafik; Steuerung über die Vita-Tasten. Siehe
-[`docs/NOTES.md`](docs/NOTES.md) für Details und
-[`docs/ANALYSE.md`](docs/ANALYSE.md) für die Analyse der APK.
+## Estado
 
-## Voraussetzungen auf der Vita
+En Vita3K se juega con táctil y con botones: Office, Corridors, Hospital, Rooms, Defense y
+City Park. En una PS Vita real la primera versión arrancó, con sonido, y se terminó un nivel, pero
+caía a 6-13 fps con varios zombies. El dibujo en otro hilo y las esperas por cuadro de la GPU, hechos
+después para eso, solo se probaron en Vita3K. Para abrirlo en la PC: `tools/jugar.sh`.
 
-- [kubridge](https://github.com/bythos14/kubridge) (in `ur0:tai/config.txt`)
-- `libshacccg.suprx` (ShaRKBR33D)
-- eine eigene APK von Ninja Arashi (analysiert: Version 1.9.3, armeabi-v7a)
+## Controles
 
-## Installation
+| Botón | En la partida | En los menús |
+|---|---|---|
+| Stick derecho | Apuntar | |
+| R | Disparar | |
+| Cruceta o stick izquierdo | Caminar | Mover el cursor |
+| L o Círculo | Patada | Círculo: volver |
+| Cuadrado | Recargar | |
+| Triángulo | Cambiar de arma | |
+| Cruz | Usar (puertas) | Tocar |
+| Start o Select | Pausa | Volver |
 
-1. VPK aus den GitHub-Actions-Artefakten (oder dem `builds`-Branch) installieren.
-2. Aus der APK (ist ein ZIP) kopieren nach `ux0:data/ninjaarashi/`:
-   - die APK selbst als `base.apk`
-   - `lib/armeabi-v7a/libunity.so` → `lib/libunity.so`
-   - `lib/armeabi-v7a/libil2cpp.so` → `lib/libil2cpp.so`
-3. Starten. Die Spieldaten werden beim ersten Gebrauch aus `base.apk`
-   entpackt und per CRC geprüft. Das Log steht in `ux0:data/ninjaarashi/log.txt`.
+La pantalla táctil funciona siempre, igual que en el celular.
 
-### Optional: Textur-Cache am PC vorbereiten
+## Qué hace falta
 
-Die Vita rechnet die ETC2-Texturen des Spiels in DXT5 um (beim ersten Laden
-langsam, danach aus `ux0:data/ninjaarashi/texcache`). Damit schon der erste
-Start schnell lädt, kann der Cache am PC aus der eigenen APK gebaut werden:
+- VitaSDK en `~/vitasdk` y los submódulos (`git submodule update --init`).
+- La APK 2.0.8 (build 599, armeabi-v7a). `preparar_datos.py` comprueba su SHA256.
+- `libshacccg.suprx` en `ur0:data/`, en la consola y en Vita3K.
+- En la consola: `kubridge.skprx` cargado desde `tai/config.txt`.
+
+## Compilar
 
 ```sh
-pip install UnityPy
-python3 tools/texcache/make_texcache.py Ninja-Arashi.apk out
-# dann out/texcache nach ux0:data/ninjaarashi/ kopieren
+export VITASDK=$HOME/vitasdk PATH=$HOME/vitasdk/bin:$PWD/venv/bin:$PATH
+cmake -S . -B build -G 'Unix Makefiles' -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j12          # build/flatzombies.vpk
+./venv/bin/python tools/preparar_datos.py apks/fz_2.0.8_dev.apk datos/
 ```
 
-## Steuerung
+`tools/para_consola.sh` arma `datos/consola/data/`, que se copia sobre `ux0:data/`: datos del juego,
+shaders ya compilados y el VPK para instalar. El registro queda en
+`ux0:data/flatzombies/log.txt`.
 
-| Vita | Spiel |
+## Archivos de prueba
+
+Archivos (vacíos, salvo aclaración) que se crean en `ux0:data/flatzombies/`:
+
+| Archivo | Efecto |
 |---|---|
-| Steuerkreuz ←/→, linker Stick | laufen |
-| ✕ (oder ↑) | springen |
-| □ | Shuriken |
-| ○ oder R | Dash |
-| △ | verwandeln |
-| L | Check-Knopf |
-| START | Pause |
-| L + R + ↓ | Diagnose: einen Frame protokollieren und Screenshot speichern |
-| L + R + SELECT (3 s) | Diagnose: Core-Dump |
+| `sin_shaders.txt` | Arranca sin `libshacccg.suprx`. No dibuja nada. |
+| `sin_gc.txt` | Apaga el recolector de basura y saltea los sprites de daño. |
+| `gc_estres.txt` | Fuerza una recolección completa cada 5 cuadros. |
+| `color32.txt` | Deja las texturas en 32 bits (se queda sin memoria al empezar una partida). |
+| `sin_hilo_render.txt` | Unity dibuja desde el hilo principal, como en la primera versión (para comparar). |
+| `capturas.txt` | Guarda una captura TGA cada 150 cuadros. En Vita3K requiere `disable-surface-sync: false`. |
+| `toques.txt` | No va vacío: toques automáticos, una línea `<cuadro> <x> <y> <duración>` por toque. |
+| `botones.txt` | No va vacío: botones automáticos, `<cuadro> <botones en hexa> <stick derecho Y> <duración>`. |
+| `clases.txt` | No va vacío: clases del juego, una por línea; sus campos y métodos van al registro. |
 
-Die Touch-Knöpfe des Spiels werden ausgeblendet; der Touchscreen funktioniert
-weiterhin (z. B. in den Menüs).
+## Decisiones
 
-## Bauen
+- **Render en un solo hilo** (`gfx-disable-mt-rendering=1`): vitaGL no admite dos hilos dibujando.
+- **Recolector de basura con pausa cooperativa** (`na_gcpark.c`): IL2CPP pausa hilos con señales y la
+  Vita no tiene. Apagarlo no alcanza, porque al armar los sprites de daño el juego genera unos 50 MB
+  de basura por segundo. Las funciones del kernel para pausar hilos no andan en Vita3K. Por eso cada
+  hilo se da por pausado mientras espera en una llamada bloqueante. Usa direcciones fijas de la 2.0.8.
+- **Texturas en 16 bits** (`na_gles3.c`): el juego trae más de 100 MB de sprites sin comprimir y
+  llenaban la memoria. Los de colores planos se guardan en RGBA4444/RGB565 (la mitad), los que tienen
+  mucho detalle igual pero con tramado, y los degradados suaves, como la luz, quedan en 32 bits. DXT5
+  ocuparía un cuarto, pero casi todos tienen tamaños que no son potencia de dos.
+- **Shaders ya compilados** (`tools/juntar_shaders.py`): compilarlos en plena partida la congelaba
+  hasta 3 segundos. Se juntan los que compiló Vita3K y se copian a la consola. No van en el VPK.
+- **Controles** (`na_game.c`): el juego es solo táctil. El loader busca al jugador por nombre con la API
+  de IL2CPP y usa sus propios métodos y botones. Si algo no aparece, queda el táctil.
+- **Reflejos del cielo salteados** (`na_gles3.c`): Unity los dibuja en texturas cúbicas al cargar Defense
+  y Hospital, vitaGL no lo admite y se colgaba. En un juego 2D no se ven.
+- **Dibujo en otro hilo**: Unity arma el cuadro en un núcleo y otro hilo hace las llamadas gráficas.
+  Pide 32 MB fijos para pasar las órdenes; se parchea a 4 MB (`patch.c`) porque Office se quedaba sin memoria.
+- **Esperas a la GPU por cuadro**: se espera solo el cuadro pedido, con el contador de escenas de vitaGL.
+  Antes se esperaba todo el trabajo enviado (`sceGxmFinish`), 34 ms por cuadro en la consola.
+- **Mismo VPK para Vita3K y consola** (`ku_compat.c`): usa las funciones de kubridge y, si faltan,
+  las equivalentes que sí tiene el emulador.
+- **Direcciones fijas para las tres librerías** (`na_modules.c`): el loader comprueba que no se pisen.
 
-Wie der Ninjago-Port: VitaSDK-softfp plus vdpm-Pakete, dann
+`tools/simbolos.py` traduce las direcciones `I+...` del registro a nombres de métodos C#.
 
-```sh
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-cmake --build build
-```
+## Créditos
 
-Prüfungen ohne Vita-Toolchain:
-
-```sh
-python3 tools/check_imports.py      # jeder Import der Bibliotheken hat einen Eintrag
-cc -Isource tools/shader_test.c source/na_shaders.c -o shader_test && ./shader_test
-```
-
-## Aufbau
-
-| Datei | Inhalt |
-|---|---|
-| `source/na_modules.c` | Laden von libunity/libil2cpp, `dlopen`/`dlsym`/`dladdr`, Unwind-Tabellen, `dl_iterate_phdr` |
-| `source/na_dynlib.c` | Unity-spezifische Importe (stdio, Properties, `sysconf`, Threads, Signale, Locale) |
-| `source/dynlib.c` | allgemeine Importtabelle aus dem soloader-boilerplate |
-| `source/na_android.c` | ALooper, ANativeWindow, ASensor, AChoreographer |
-| `source/na_egl.c` | EGL mit ES-3.0-Konfiguration |
-| `source/na_gles3.c` | GLES-3.0-Schicht über vitaGL (Version, Limits, TexStorage, ClearBuffer, Stubs) |
-| `source/na_shaders.c` | GLSL ES 3.00 → GLSL ES 1.00 für vitaGL |
-| `source/na_java.c` | Java-Seite: Context, Build, Locale, DisplayMetrics, SharedPreferences |
-| `source/na_unity.c` | `JNI_OnLoad`, `RegisterNatives`, Startsequenz, `nativeRender` |
-| `source/na_sles.c` | OpenSL ES auf SceAudio (aus dem Ninjago-Port) |
-
-Grundlage: [soloader-boilerplate](https://github.com/v-atamanenko/soloader-boilerplate)
-(Andy Nguyen, Rinnegatamante, Volodymyr Atamanenko) und der
-[Ninjago-Port](https://github.com/RONIN0095/Ninjago-Vita). Lizenz: MIT.
+Basado en el port de Ninja Arashi para PS Vita (documentación original en `docs/ninja-arashi/`), que
+a su vez usa soloader-boilerplate de Volodymyr Atamanenko, so_util, FalsoJNI, vitaGL y kubridge.
+Licencia MIT, ver `LICENSE`.

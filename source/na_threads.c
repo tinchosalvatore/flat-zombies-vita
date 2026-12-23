@@ -8,8 +8,8 @@
  *    and the code addresses found on the waiting thread's stack;
  *  - the report reads each thread's state and CPU time from the kernel twice,
  *    so busy threads show up, and lists code addresses on their stacks.
- * Addresses are printed as U+offset (libunity), I+offset (libil2cpp) and
- * L+offset (the loader).
+ * Addresses are printed as U+offset (libunity), I+offset (libil2cpp),
+ * X+offset (libxlua) and L+offset (the loader).
  */
 
 #include <stdint.h>
@@ -18,16 +18,22 @@
 #include <psp2/kernel/threadmgr.h>
 #include <psp2/kernel/processmgr.h>
 
+#include "na_modules.h"
 #include "na_threads.h"
 #include "utils/logger.h"
 
 #define MAX_THREADS 128
 #define CHAIN 16
 
-#define IL2CPP_LO 0x98100000u
-#define IL2CPP_HI (0x98100000u + 0x25b3250u)
-#define UNITY_LO 0x9AA00000u
-#define UNITY_HI (0x9AA00000u + 0xeac7d0u)
+// text of the libraries, wherever na_modules.c put them
+#define TEXT_LO(id) ((uint32_t)na_libs[id].mod.text_base)
+#define TEXT_HI(id) ((uint32_t)(na_libs[id].mod.text_base + na_libs[id].mod.text_size))
+#define IL2CPP_LO TEXT_LO(NA_LIB_IL2CPP)
+#define IL2CPP_HI TEXT_HI(NA_LIB_IL2CPP)
+#define UNITY_LO TEXT_LO(NA_LIB_UNITY)
+#define UNITY_HI TEXT_HI(NA_LIB_UNITY)
+#define XLUA_LO TEXT_LO(NA_LIB_XLUA)
+#define XLUA_HI TEXT_HI(NA_LIB_XLUA)
 #define LOADER_LO 0x81000000u
 #define LOADER_HI 0x81200000u
 
@@ -51,12 +57,14 @@ static volatile int n_slots = 0;
 
 static int is_code(uint32_t v) {
     return (v >= UNITY_LO && v < UNITY_HI) || (v >= IL2CPP_LO && v < IL2CPP_HI) ||
+           (v >= XLUA_LO && v < XLUA_HI) ||
            (v >= LOADER_LO && v < LOADER_HI);
 }
 
 static const char *fmt_addr(uint32_t v, char *buf, size_t n) {
     if (v >= UNITY_LO && v < UNITY_HI) snprintf(buf, n, "U+%x", (unsigned)(v - UNITY_LO));
     else if (v >= IL2CPP_LO && v < IL2CPP_HI) snprintf(buf, n, "I+%x", (unsigned)(v - IL2CPP_LO));
+    else if (v >= XLUA_LO && v < XLUA_HI) snprintf(buf, n, "X+%x", (unsigned)(v - XLUA_LO));
     else if (v >= LOADER_LO && v < LOADER_HI) snprintf(buf, n, "L+%x", (unsigned)(v - LOADER_LO));
     else snprintf(buf, n, "%x", (unsigned)v);
     return buf;
@@ -176,5 +184,46 @@ void na_threads_report(void) {
                 len += snprintf(line + len, sizeof(line) - len, " %s", fmt_addr(found[k], a, sizeof(a)));
         }
         l_info("%s", line);
+    }
+}
+
+// A return address follows a BL/BLX (il2cpp is ARM, libunity ARM and Thumb)
+static int is_return_address(uint32_t v) {
+    if (v & 1) {
+        if (v < UNITY_LO + 5 || v >= UNITY_HI) return 0;
+        const uint16_t *t = (const uint16_t *)(v - 1);
+        return ((t[-2] & 0xF800) == 0xF000 && (t[-1] & 0xC000) == 0xC000) || (t[-1] & 0xFF87) == 0x4780;
+    }
+    if (v & 3) return 0;
+    if (!((v >= UNITY_LO + 4 && v < UNITY_HI) || (v >= IL2CPP_LO + 4 && v < IL2CPP_HI))) return 0;
+    uint32_t op = *(volatile uint32_t *)(v - 4);
+    return (op & 0x0F000000) == 0x0B000000 || (op & 0x0FFFFFF0) == 0x012FFF30;
+}
+
+void na_log_stack(const char *what) {
+    SceKernelThreadInfo info;
+    memset(&info, 0, sizeof(info));
+    info.size = sizeof(info);
+    uintptr_t sp = (uintptr_t)__builtin_frame_address(0), top = sp + 4096;
+    if (sceKernelGetThreadInfo(sceKernelGetThreadId(), &info) >= 0 && info.stack) {
+        uintptr_t hi = (uintptr_t)info.stack + info.stackSize;
+        if (hi > sp) top = hi < sp + 32768 ? hi : sp + 32768;
+    }
+    // static: on the stack, the scan would find its own output
+    static uint32_t v[64];
+    static char line[64 * 12 + 1];
+    int n = 0, o = 0;
+    for (uintptr_t p = sp & ~3u; p + 4 <= top && n < 64; p += 4) {
+        uint32_t a = *(volatile uint32_t *)p;
+        if (is_return_address(a)) v[n++] = a;
+    }
+    line[0] = 0;
+    for (int i = 0; i < n; i++) {
+        char b[16];
+        o += snprintf(line + o, sizeof(line) - o, " %s", fmt_addr(v[i], b, sizeof(b)));
+        if (i % 12 == 11 || i == n - 1) {
+            l_info("[STACK] %s:%s", what, line);
+            o = 0;
+        }
     }
 }

@@ -31,6 +31,7 @@
 #include "na_modules.h"
 
 void na_dynlib_init(void);
+int ku_compat_probe(void); // ku_compat.c
 
 void soloader_init_all() {
 	// Launch `app0:configurator.bin` on `-config` init param
@@ -56,7 +57,8 @@ void soloader_init_all() {
         l_success("FIOS initialized.");
 #endif
 
-    if (!module_loaded("kubridge")) {
+    // Vita3K implements kubridge's functions without listing the module
+    if (!module_loaded("kubridge") && !ku_compat_probe()) {
         l_fatal("kubridge is not loaded.");
         fatal_error("Error: kubridge.skprx is not installed.");
     }

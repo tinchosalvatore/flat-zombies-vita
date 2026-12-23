@@ -19,6 +19,7 @@
  */
 
 #include "na_input.h"
+#include "na_game.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -30,7 +31,6 @@
 #include "jni_objects.h"
 #include "na_android.h"
 #include "na_unity.h"
-#include "na_hud.h"
 #include "utils/logger.h"
 
 #define ACTION_DOWN 0
@@ -90,40 +90,11 @@ static void send_motion(int action, int action_index, const touch_point *pts, in
     retire(ev);
 }
 
-
-/*
- * Buttons -> touches on the game's on-screen controls. The game reads only
- * its touch buttons (no key or gamepad input), so a held button is a finger
- * held on the matching control. Positions come from the level scenes'
- * canvas (CanvasScaler: 800x600 reference, matched to width -> x1.2 on the
- * 960x544 screen; Unity's y is measured from the bottom):
- *   Left  (0,0)+(67.3,77)     Right (0,0)+(201.4,77.2)
- *   Up/jump (1,0)+(-61.1,60)  Fi/shuriken (1,0)+(-51.5,214.5)
- *   Dash (1,0)+(-224.9,48)    Trans (1,0)+(-166.2,164.1)
- *   Check (0,0.5)+(49.9,0)    Back/pause (1,1)+(-29.1,-29.4)
- */
-#define VPAD_LEFT 0x10000000u // left stick pushed left/right
-#define VPAD_RIGHT 0x20000000u
-static const struct {
-    uint32_t buttons; // any of these
-    float x, y;       // screen pixels, y from the top
-} vpad[] = {
-    { SCE_CTRL_LEFT | VPAD_LEFT, 80.8f, 451.6f },     // Left
-    { SCE_CTRL_RIGHT | VPAD_RIGHT, 241.7f, 451.4f },  // Right
-    { SCE_CTRL_CROSS | SCE_CTRL_UP, 886.7f, 472.0f }, // jump
-    { SCE_CTRL_SQUARE, 898.2f, 286.6f },              // shuriken
-    { SCE_CTRL_CIRCLE | SCE_CTRL_RTRIGGER, 690.1f, 486.4f }, // dash
-    { SCE_CTRL_TRIANGLE, 760.6f, 347.1f },            // transform
-    { SCE_CTRL_LTRIGGER, 59.9f, 272.0f },             // check
-    { SCE_CTRL_START, 925.1f, 35.3f },                // pause
-};
-#define N_VPAD (int)(sizeof(vpad) / sizeof(vpad[0]))
-
 volatile int na_trace_request = 0;
 
 static SceCtrlData last_pad;
 
-static uint32_t vpad_buttons(void) {
+static uint32_t read_buttons(void) {
     SceCtrlData pad;
     memset(&pad, 0, sizeof(pad));
     if (sceCtrlPeekBufferPositive(0, &pad, 1) < 0) return 0;
@@ -138,8 +109,6 @@ static uint32_t vpad_buttons(void) {
     if (combo && !trace_combo) na_trace_request = 1;
 #endif
     trace_combo = combo;
-    if (pad.lx < 64) b |= VPAD_LEFT;
-    if (pad.lx > 192) b |= VPAD_RIGHT;
     // L+R+SELECT is the watchdog's core dump combo: no touches for it
     if ((b & (SCE_CTRL_LTRIGGER | SCE_CTRL_RTRIGGER | SCE_CTRL_SELECT)) ==
         (SCE_CTRL_LTRIGGER | SCE_CTRL_RTRIGGER | SCE_CTRL_SELECT))
@@ -148,7 +117,7 @@ static uint32_t vpad_buttons(void) {
 }
 
 /*
- * Menus: a cursor moved with the D-pad or the left stick; Cross taps where
+ * A cursor moved with the D-pad or the left stick; Cross taps where
  * it is (a finger held while Cross is held, so sliders and scroll lists
  * work too). It shows while it is used and hides after 6 s, or when the
  * screen is touched.
@@ -179,20 +148,124 @@ static void menu_cursor(uint32_t b, int touched) {
 // Called before each swap: draws the cursor while it is in use
 void na_input_draw_cursor(void) {
     void na_gl_draw_cursor(int x, int y);
-    if (cursor_until && sceKernelGetProcessTimeWide() < cursor_until && !na_hud_in_level())
+    if (cursor_until && sceKernelGetProcessTimeWide() < cursor_until)
         na_gl_draw_cursor((int)cursor_x, (int)cursor_y);
 }
 
 /*
- * The pop-up's X is tapped 3 times at most (8 frames down, 22 up), and not
- * at all once the screen is touched or a button pressed: then the pop-up
- * is the player's, with the cursor (Cross) or a finger, Accept included.
+ * Test: toques.txt has one "<swap> <x> <y> <frames>" per line, screen pixels: a
+ * finger goes down there at that frame, for that many frames. Makes test runs repeatable.
  */
-static int gdpr_t = 0, gdpr_manual = 0;
-static int gdpr_auto(uint32_t b, int touched) {
-    if (touched || b) gdpr_manual = 1;
-    if (gdpr_manual || gdpr_t >= 3 * 30) return 0;
-    return 1;
+static int scripted_touch(float *x, float *y) {
+    extern volatile int na_egl_swap_count;
+    static struct { int swap; float x, y; int len; } taps[64];
+    static int n = -1;
+    if (n < 0) {
+        n = 0;
+        FILE *f = fopen(DATA_PATH "toques.txt", "r");
+        if (f) {
+            while (n < 64 && fscanf(f, "%d %f %f %d", &taps[n].swap, &taps[n].x, &taps[n].y, &taps[n].len) == 4) n++;
+            fclose(f);
+            l_info("[INPUT] toques.txt: %d touches", n);
+        }
+    }
+    for (int i = 0; i < n; i++)
+        if (na_egl_swap_count >= taps[i].swap && na_egl_swap_count < taps[i].swap + taps[i].len) {
+            *x = taps[i].x;
+            *y = taps[i].y;
+            return 1;
+        }
+    return 0;
+}
+
+/*
+ * Test: botones.txt has one "<swap> <buttons, hex> <right stick y> <frames>" per line
+ */
+static int scripted_ry = 0;
+static uint32_t scripted_buttons(void) {
+#ifndef NA_RELEASE
+    extern volatile int na_egl_swap_count;
+    static struct { int swap, len, ry; uint32_t b; } keys[64];
+    static int n = -1;
+    if (n < 0) {
+        n = 0;
+        FILE *f = fopen(DATA_PATH "botones.txt", "r");
+        if (f) {
+            while (n < 64 && fscanf(f, "%d %x %d %d", &keys[n].swap, (unsigned *)&keys[n].b, &keys[n].ry, &keys[n].len) == 4) n++;
+            fclose(f);
+        }
+    }
+    uint32_t b = 0;
+    scripted_ry = 0;
+    for (int i = 0; i < n; i++)
+        if (na_egl_swap_count >= keys[i].swap && na_egl_swap_count < keys[i].swap + keys[i].len) {
+            b |= keys[i].b;
+            scripted_ry = keys[i].ry;
+        }
+    return b;
+#else
+    return 0;
+#endif
+}
+
+static na_game_state game;
+static uint32_t pad_buttons = 0;
+
+static void add_finger(touch_point *now, int *n, int id, float x, float y) {
+    if (*n >= MAX_POINTERS) return;
+    now[*n].id = id;
+    now[*n].x = x;
+    now[*n].y = y;
+    (*n)++;
+}
+
+/*
+ * In a level: right stick aims, R shoots, D-pad or left stick walks, L or
+ * Circle kicks, Square reloads, Triangle switches weapon, Cross uses doors.
+ * Shooting, walking and kicking are fingers on the screen, like the game expects;
+ * the aim stays right of the on-screen buttons so that shooting never hits one.
+ */
+#define AIM_MIN_X 300
+static float aim_x = 700, aim_y = 300;
+
+static float stick(int v) { // dead zone, then finer near the center
+    float d = (v - 128) / 127.0f;
+    float a = d < 0 ? -d : d;
+    if (a < 0.18f) return 0;
+    a = (a - 0.18f) / 0.82f;
+    return (d < 0 ? -1 : 1) * a * (0.35f + 0.65f * a);
+}
+
+static void play_controls(uint32_t b, touch_point *now, int *n) {
+    uint32_t pressed = b & ~pad_buttons;
+    uint64_t t = sceKernelGetProcessTimeWide();
+    static uint64_t last_t = 0;
+    float dt = last_t && t - last_t < 100000 ? (t - last_t) / 16667.0f : 1.0f;
+    last_t = t;
+    float dx = stick(last_pad.rx) * 9.0f * dt, dy = (stick(last_pad.ry) * 9.0f + scripted_ry) * dt;
+    cursor_until = 0;
+    if (dx || dy) {
+        aim_x += dx;
+        aim_y += dy;
+        if (aim_x < AIM_MIN_X) aim_x = AIM_MIN_X;
+        if (aim_x > SCREEN_W - 10) aim_x = SCREEN_W - 10;
+        if (aim_y < 10) aim_y = 10;
+        if (aim_y > SCREEN_H - 10) aim_y = SCREEN_H - 10;
+        if (!(b & SCE_CTRL_RTRIGGER)) na_game_aim(aim_x, aim_y);
+    } else if (*n > 0 && now[0].x > AIM_MIN_X) { // aimed by touch: go on from there
+        aim_x = now[0].x;
+        aim_y = now[0].y;
+    }
+    if (b & SCE_CTRL_RTRIGGER) add_finger(now, n, 200, aim_x, aim_y);
+    float lx = stick(last_pad.lx);
+    if (game.can_move) {
+        if ((b & SCE_CTRL_LEFT) || lx < -0.2f) add_finger(now, n, 202, 88, 468);
+        else if ((b & SCE_CTRL_RIGHT) || lx > 0.2f) add_finger(now, n, 203, 210, 468);
+    }
+    if (game.can_kick && (b & (SCE_CTRL_LTRIGGER | SCE_CTRL_CIRCLE))) add_finger(now, n, 204, 88, 348);
+    if (pressed & SCE_CTRL_SQUARE) na_game_press(NA_GAME_RELOAD);
+    if (pressed & SCE_CTRL_TRIANGLE) na_game_press(NA_GAME_SWITCH);
+    if (pressed & SCE_CTRL_CROSS) na_game_press(NA_GAME_USE);
 }
 
 static void poll_touch(void) {
@@ -208,38 +281,22 @@ static void poll_touch(void) {
         now[n_now].y = td.report[i].y * (float)SCREEN_H / 1088.0f;
         n_now++;
     }
-    uint32_t b = vpad_buttons();
-    if (na_hud_in_level()) {
-        cursor_until = 0;
-        for (int k = 0; k < N_VPAD && n_now < MAX_POINTERS; k++) {
-            if (!(b & vpad[k].buttons)) continue;
-            now[n_now].id = 128 + k; // real fingers are 0..127
-            now[n_now].x = vpad[k].x;
-            now[n_now].y = vpad[k].y;
-            n_now++;
-        }
-    } else if (na_hud_gdpr_up() && gdpr_auto(b, td.reportNum > 0)) {
-        /*
-         * The privacy pop-up at the start: its X ("do not accept", the
-         * privacy-friendly answer; there is no network anyway) is tapped,
-         * 8 frames down, 22 up, until the pop-up is gone. Canvas/GDPR/
-         * GDPR Popup: 234.6x261.5 at the centre, X at (1,1)+(-20.8,-16.3),
-         * 800x600 reference matched to width (x1.2).
-         */
-        if (gdpr_t++ % 30 < 8 && n_now < MAX_POINTERS) {
-            now[n_now].id = 201;
-            now[n_now].x = SCREEN_W / 2 + (234.6f / 2 - 20.8f) * 1.2f;
-            now[n_now].y = SCREEN_H / 2 - (261.5f / 2 - 16.3f) * 1.2f;
-            n_now++;
-        }
+    uint32_t b = read_buttons() | scripted_buttons();
+    na_game_poll(&game);
+    if (game.playing) {
+        play_controls(b, now, &n_now);
     } else {
         menu_cursor(b, td.reportNum > 0);
-        if ((b & SCE_CTRL_CROSS) && n_now < MAX_POINTERS) {
-            now[n_now].id = 200; // the cursor's finger
-            now[n_now].x = cursor_x;
-            now[n_now].y = cursor_y;
-            n_now++;
-        }
+        if (b & SCE_CTRL_CROSS) add_finger(now, &n_now, 200, cursor_x, cursor_y); // real ones are 0..127
+    }
+    pad_buttons = b;
+
+    float sx, sy;
+    if (n_now < MAX_POINTERS && scripted_touch(&sx, &sy)) {
+        now[n_now].id = 201;
+        now[n_now].x = sx;
+        now[n_now].y = sy;
+        n_now++;
     }
 
     // Lifted fingers: POINTER_UP (or UP for the last one), sent while the
@@ -286,28 +343,10 @@ static void poll_touch(void) {
 }
 
 /*
- * Buttons -> KeyEvents (Android key codes)
+ * Buttons -> KeyEvents. Only Android's Back (Unity's Escape): Start pauses a
+ * level, Circle goes back in the menus, Select does it anywhere. The rest is not sent, since
+ * Unity would also press whatever menu button was touched last.
  */
-static const struct {
-    uint32_t button;
-    int keycode;
-} keymap[] = {
-    { SCE_CTRL_CROSS, 96 },     // BUTTON_A
-    { SCE_CTRL_CIRCLE, 97 },    // BUTTON_B
-    { SCE_CTRL_SQUARE, 99 },    // BUTTON_X
-    { SCE_CTRL_TRIANGLE, 100 }, // BUTTON_Y
-    { SCE_CTRL_LTRIGGER, 102 }, // BUTTON_L1
-    { SCE_CTRL_RTRIGGER, 103 }, // BUTTON_R1
-    { SCE_CTRL_START, 108 },    // BUTTON_START
-    { SCE_CTRL_SELECT, 4 },     // BACK
-    { SCE_CTRL_UP, 19 },        // DPAD_UP
-    { SCE_CTRL_DOWN, 20 },      // DPAD_DOWN
-    { SCE_CTRL_LEFT, 21 },      // DPAD_LEFT
-    { SCE_CTRL_RIGHT, 22 },     // DPAD_RIGHT
-};
-
-static uint32_t prev_buttons = 0;
-
 static void send_key(int action, int keycode) {
     jobject ev = jo_new_object("android/view/KeyEvent");
     jo_set_int(ev, "__action", action);
@@ -323,14 +362,11 @@ static void poll_buttons(void) {
     SceCtrlData pad;
     memset(&pad, 0, sizeof(pad));
     if (sceCtrlPeekBufferPositive(0, &pad, 1) < 0) return;
-    uint32_t changed = pad.buttons ^ prev_buttons;
-    for (unsigned i = 0; i < sizeof(keymap) / sizeof(keymap[0]); i++)
-        if (changed & keymap[i].button)
-            send_key((pad.buttons & keymap[i].button) ? 0 : 1, keymap[i].keycode);
-    // menus: Circle is Android's Back (Unity's Escape) as well
-    if ((changed & SCE_CTRL_CIRCLE) && !na_hud_in_level())
-        send_key((pad.buttons & SCE_CTRL_CIRCLE) ? 0 : 1, 4);
-    prev_buttons = pad.buttons;
+    uint32_t back = SCE_CTRL_START | SCE_CTRL_SELECT | (game.playing ? 0 : SCE_CTRL_CIRCLE);
+    static int down = 0;
+    int now = ((pad.buttons | pad_buttons) & back) != 0;
+    if (now != down && (now || down)) send_key(now ? 0 : 1, 4);
+    down = now;
 }
 
 void na_input_poll(void) {

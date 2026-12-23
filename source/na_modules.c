@@ -23,6 +23,8 @@
  */
 
 #include "na_modules.h"
+#include "na_prof.h"
+#include "na_gcpark.h"
 #include "na_aaudio.h"
 
 #include <stdio.h>
@@ -45,12 +47,17 @@ void *na_gl_get_proc(const char *name);
  * Address layout (kubridge allocates at fixed addresses). so_util puts a
  * 64 KB patch arena right below each load address.
  *
- *   0x98100000  libil2cpp.so  ~42.0 MB (text 39.4 MB + data/bss)
- *   0x9AA00000  libunity.so   ~15.6 MB (text 14.7 MB + data/bss)
+ *   0x98000000  libxlua.so     0x5F6EC bytes  (Lua 5.3, DllImport("xlua"))
+ *   0x98100000  libil2cpp.so 0x299CC30 bytes  (43.6 MB, ends at 0x9AA9CC30)
+ *   0x9AB00000  libunity.so   0xFE9A9C bytes  (16.6 MB, ends at 0x9BAE9A9C)
+ *
+ * Sizes of version 2.0.8 (build 599). na_modules_load() checks that no
+ * library reaches into the next one.
  */
 NaLib na_libs[NA_LIB_COUNT] = {
-    [NA_LIB_UNITY]  = { "libunity.so",  DATA_PATH "lib/libunity.so",  0x9AA00000, 1 },
+    [NA_LIB_UNITY]  = { "libunity.so",  DATA_PATH "lib/libunity.so",  0x9AB00000, 1 },
     [NA_LIB_IL2CPP] = { "libil2cpp.so", DATA_PATH "lib/libil2cpp.so", 0x98100000, 1 },
+    [NA_LIB_XLUA]   = { "libxlua.so",   DATA_PATH "lib/libxlua.so",   0x98000000, 1 },
 };
 
 // Path that Android would report for the libraries (dladdr, /proc/self/maps).
@@ -86,10 +93,23 @@ static int read_phdrs(NaLib *lib) {
     return r == sz ? 0 : -1;
 }
 
+// so_util reads a whole file into a temporary block before copying it to its
+// place: the biggest library goes first, while the most memory is free.
+static const NaLibId load_order[NA_LIB_COUNT] = { NA_LIB_IL2CPP, NA_LIB_UNITY, NA_LIB_XLUA };
+
+// First address after a library's last segment
+static uintptr_t lib_end(const NaLib *lib) {
+    uintptr_t end = lib->mod.text_base + lib->mod.text_size;
+    for (int d = 0; d < lib->mod.n_data; d++)
+        if (lib->mod.data_base[d] + lib->mod.data_size[d] > end)
+            end = lib->mod.data_base[d] + lib->mod.data_size[d];
+    return end;
+}
+
 void na_modules_load(void) {
     // Load everything first so that so_util can link libraries to each other.
-    for (int i = 0; i < NA_LIB_COUNT; i++) {
-        NaLib *lib = &na_libs[i];
+    for (int n = 0; n < NA_LIB_COUNT; n++) {
+        NaLib *lib = &na_libs[load_order[n]];
         if (!file_exists(lib->path)) {
             if (lib->required)
                 fatal_error("Missing game file:\n%s\n\nExtract lib/armeabi-v7a/%s from the APK.",
@@ -107,6 +127,10 @@ void na_modules_load(void) {
         l_info("  text 0x%08x+0x%x, %d data segment(s), exidx 0x%08x (%u entries)",
                lib->mod.text_base, lib->mod.text_size, lib->mod.n_data,
                lib->mod.exidx_base, lib->mod.exidx_size / 8);
+        for (int i = 0; i < NA_LIB_COUNT; i++)
+            if (na_libs[i].load_addr > lib->load_addr && lib_end(lib) > na_libs[i].load_addr - 0x10000)
+                fatal_error("%s (ends at 0x%08x) overlaps %s.\nWrong game version? Expected: 2.0.8.",
+                            lib->soname, (unsigned)lib_end(lib), na_libs[i].soname);
     }
 
     for (int i = 0; i < NA_LIB_COUNT; i++) {
@@ -243,7 +267,9 @@ static void *intercept(const char *symbol) {
         l_info("dlsym(%s): empty traces", symbol);
         return (void *)&native_stack_trace_empty;
     }
-    if (strncmp(symbol, "il2cpp_gc_", 10) != 0) return NULL;
+    void *prof = na_prof_intercept(symbol);
+    if (prof) return prof;
+    if (strncmp(symbol, "il2cpp_gc_", 10) != 0 || na_gc_enabled()) return NULL;
     const char *s = symbol + 10;
     if (!strcmp(s, "enable") || !strcmp(s, "collect") || !strcmp(s, "start_incremental_collection") ||
         !strcmp(s, "set_mode") || !strcmp(s, "set_max_time_slice_ns")) {

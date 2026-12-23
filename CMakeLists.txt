@@ -11,9 +11,9 @@ project(so_loader C CXX)
 include("${VITASDK}/share/vita.cmake" REQUIRED)
 
 # Vita application configuration
-set(VITA_APP_NAME "Ninja Arashi")
-set(VITA_TITLEID "NARS00001")
-set(VITA_VPKNAME "ninjaarashi")
+set(VITA_APP_NAME "Flat Zombies")
+set(VITA_TITLEID "FLZV00001")
+set(VITA_VPKNAME "flatzombies")
 set(VITA_VERSION "01.00")
 set(VITA_MKSFOEX_FLAGS "-d ATTRIBUTE2=12")
 
@@ -22,14 +22,15 @@ set(PSVITAIP "192.168.0.198" CACHE STRING "PSVita IP (for FTP access)")
 set(PARSECOREPATH "$ENV{PARSECOREPATH}" CACHE STRING "vita-parse-core main.py")
 
 # Game-specific definitions
-set(DATA_PATH "ux0:data/ninjaarashi/") # Path to data (with trailing /)
-set(PACKAGE_NAME "com.blackpanther.ninjaarashi")
-add_definitions(-DDATA_PATH="${DATA_PATH}" -DGAME_PATH="${DATA_PATH}" -DPACKAGE_NAME="${PACKAGE_NAME}")
+set(DATA_PATH "ux0:data/flatzombies/") # Path to data (with trailing /)
+set(PACKAGE_NAME "com.mokvold.flatzombies_defense_free")
+add_definitions(-DDATA_PATH="${DATA_PATH}" -DGAME_PATH="${DATA_PATH}" -DPACKAGE_NAME="${PACKAGE_NAME}" -DTITLE_ID="${VITA_TITLEID}")
 
 # Release: the diagnostics of the port's development are left out (log only
 # for warnings and errors, no frame and hitch log, no draw ring, no
 # L+R+DOWN trace, no watchdog). -DNA_RELEASE=OFF builds them in again.
-option(NA_RELEASE "Leave out the development diagnostics" ON)
+# OFF by default here: the port is still being brought up.
+option(NA_RELEASE "Leave out the development diagnostics" OFF)
 if (NA_RELEASE)
   add_definitions(-DNA_RELEASE)
 endif()
@@ -105,6 +106,12 @@ endif()
 
 set(SOURCES
     source/main.c
+    source/ku_compat.c
+    source/na_suspend.c
+    source/na_gcpark.c
+    source/na_dump.c
+    source/na_game.c
+    source/na_prof.c
     source/na_aaudio.c
     source/na_android.c
     source/na_apk.c
@@ -115,9 +122,6 @@ set(SOURCES
     source/na_java.c
     source/na_looper.c
     source/na_threads.c
-    source/na_hud.c
-    source/na_dxtpatch.c
-    source/na_filecache.c
     source/na_modules.c
     source/na_shaders.c
     source/na_sles.c
@@ -250,6 +254,16 @@ if(NDK_PORT)
                         )
 endif()
 
+# kubridge calls that Vita3K lacks (source/ku_compat.c)
+target_link_libraries(${CMAKE_PROJECT_NAME}
+                      -Wl,--wrap=vgl_memalign
+  -Wl,--wrap=kuKernelAllocMemBlock
+                      -Wl,--wrap=kuKernelFlushCaches
+                      -Wl,--wrap=kuKernelRegisterAbortHandler
+                      -Wl,--wrap=kuKernelReleaseAbortHandler
+                      -Wl,--wrap=sceKernelGetMemBlockBase
+                      )
+
 target_link_libraries(${CMAKE_PROJECT_NAME}
                       -Wl,--whole-archive pthread -Wl,--no-whole-archive
                       OpenSLES
@@ -293,8 +307,7 @@ target_link_libraries(${CMAKE_PROJECT_NAME}
                       )
 
 vita_create_self(eboot.bin ${CMAKE_PROJECT_NAME} UNSAFE NOASLR)
-# LiveArea images in extras/livearea: original art drawn by
-# tools/livearea.py (no game art is published)
+# LiveArea images in extras/livearea: plain placeholders, no game art
 set(LIVEAREA_DIR "${CMAKE_SOURCE_DIR}/extras/livearea" CACHE PATH "Folder with icon0/pic0/bg0/startup.png and template.xml")
 
 vita_create_vpk(${VITA_VPKNAME}.vpk ${VITA_TITLEID} eboot.bin
@@ -304,7 +317,6 @@ vita_create_vpk(${VITA_VPKNAME}.vpk ${VITA_TITLEID} eboot.bin
                 ${CMAKE_SOURCE_DIR}/extras/cpu_present cpu_present
                 ${CMAKE_SOURCE_DIR}/extras/cpu_max_freq cpu_max_freq
                 ${CMAKE_SOURCE_DIR}/extras/meminfo meminfo
-                ${CMAKE_SOURCE_DIR}/extras/dxt_index.txt dxt_index.txt
                 ${CMAKE_SOURCE_DIR}/extras/urandom urandom
                 ${LIVEAREA_DIR}/icon0.png sce_sys/icon0.png
                 ${LIVEAREA_DIR}/pic0.png sce_sys/pic0.png

@@ -246,6 +246,7 @@ PTHR_INLINE int _cond_t_static_init(pthread_cond_t_bionic * cond, const pthread_
 }
 
 #include "na_threads.h"
+#include "na_gcpark.h"
 
 typedef struct { void *(*start)(void *); void *param; } na_tramp;
 
@@ -253,7 +254,9 @@ static void *thread_tramp(void *p) {
     na_tramp t = *(na_tramp *) p;
     free(p);
     na_thread_register("pthread", (void *)t.start);
-    return t.start(t.param);
+    void *r = t.start(t.param);
+    na_park_thread_done();
+    return r;
 }
 
 int pthread_create_soloader(pthread_t *thread, const pthread_attr_t_bionic *attr, void *(*start_game)(void *), void *param_game) {
@@ -344,7 +347,7 @@ int pthread_mutex_lock_soloader(pthread_mutex_t_bionic *mutex)
     if (!mutex) return EINVAL;
     _mutex_t_static_init(mutex, NULL);
     if (pthread_mutex_trylock(mutex->real_ptr) == 0) return 0;
-    int r = pthread_mutex_lock(mutex->real_ptr);
+    int r = NA_PARKED(pthread_mutex_lock(mutex->real_ptr));
     return r;
 }
 
@@ -364,7 +367,7 @@ int pthread_mutex_unlock_soloader(pthread_mutex_t_bionic *mutex)
 
 int pthread_join_soloader(pthread_t thread, void **value_ptr)
 {
-    int r = pthread_join(thread, value_ptr);
+    int r = NA_PARKED(pthread_join(thread, value_ptr));
     return r;
 }
 
@@ -417,7 +420,7 @@ int pthread_cond_timedwait_soloader(pthread_cond_t_bionic *cond, pthread_mutex_t
     _cond_t_static_init(cond, NULL);
     _mutex_t_static_init(mutex, NULL);
 
-    int r = pthread_cond_timedwait(cond->real_ptr, mutex->real_ptr, abstime);
+    int r = NA_PARKED(pthread_cond_timedwait(cond->real_ptr, mutex->real_ptr, abstime));
     return r;
 }
 
@@ -429,7 +432,7 @@ int pthread_cond_wait_soloader(pthread_cond_t_bionic *cond, pthread_mutex_t_bion
     _cond_t_static_init(cond, NULL);
     _mutex_t_static_init(mutex, NULL);
 
-    int r = pthread_cond_wait(cond->real_ptr, mutex->real_ptr);
+    int r = NA_PARKED(pthread_cond_wait(cond->real_ptr, mutex->real_ptr));
     return r;
 }
 
@@ -567,17 +570,19 @@ int sem_post_soloader (int * uid) {
 }
 
 int sem_timedwait_soloader (int * uid, const struct timespec * abstime) {
-    uint timeout = 1000;
-    if (sceKernelWaitSema(*uid, 1, &timeout) >= 0)
-        return 0;
-    if (!abstime) return -1;
-    long long now = (long long) current_timestamp_ms() * 1000; // us
-    long long _timeout = abstime->tv_sec * 1000 * 1000 + abstime->tv_nsec / 1000; // us
-    if (_timeout-now >= 0) return -1;
-    uint timeout_real = _timeout - now;
-    if (sceKernelWaitSema(*uid, 1, &timeout_real) < 0)
+    if (sceKernelPollSema(*uid, 1) >= 0) return 0;
+    if (!abstime) {
+        errno = EINVAL;
         return -1;
-    return 0;
+    }
+    long long now = (long long) current_timestamp_ms() * 1000; // us
+    long long left = (long long) abstime->tv_sec * 1000000 + abstime->tv_nsec / 1000 - now;
+    if (left > 0) {
+        uint timeout = left > 0x7fffffff ? 0x7fffffff : (uint) left;
+        if (NA_PARKED(sceKernelWaitSema(*uid, 1, &timeout)) >= 0) return 0;
+    }
+    errno = 110; // ETIMEDOUT (bionic)
+    return -1;
 }
 
 int sem_trywait_soloader (int * uid) {
@@ -588,7 +593,7 @@ int sem_trywait_soloader (int * uid) {
 }
 
 int sem_wait_soloader (int * uid) {
-    int r = sceKernelWaitSema(*uid, 1, NULL);
+    int r = NA_PARKED(sceKernelWaitSema(*uid, 1, NULL));
     if (r < 0)
         return -1;
     return 0;

@@ -53,6 +53,10 @@ static int log_lines = 0;
 static char wbuf[32 * 1024];
 static int wbuf_len = 0;
 
+// While the game starts every line is written at once: a crash would lose the
+// lines that explain it (main.c clears this after the first frames)
+volatile int log_sync = 1;
+
 static void log_to_file(int t, const char *fmt, va_list list) {
     if (log_fd < 0) {
         log_fd = sceIoOpen(LOG_FILE, SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0777);
@@ -75,7 +79,7 @@ static void log_to_file(int t, const char *fmt, va_list list) {
     }
     sceClibMemcpy(wbuf + wbuf_len, buffer_c, n);
     wbuf_len += n;
-    if (t >= LT_WARN && t <= LT_FATAL) {
+    if (log_sync || (t >= LT_WARN && t <= LT_FATAL)) {
         sceIoWrite(fd, wbuf, wbuf_len);
         wbuf_len = 0;
     }

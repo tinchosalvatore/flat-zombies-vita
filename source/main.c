@@ -7,12 +7,13 @@
 
 /**
  * @file  main.c
- * @brief Ninja Arashi (Unity 6, IL2CPP) loader for the PS Vita.
+ * @brief Flat Zombies 2.0.8 (Unity 6, IL2CPP) loader for the PS Vita.
  *
- * Data layout on the Vita (DATA_PATH = ux0:data/ninjaarashi/):
+ * Data layout on the Vita (DATA_PATH = ux0:data/flatzombies/):
  *   base.apk               the game's APK (Unity reads its assets from it)
  *   lib/libunity.so        lib/armeabi-v7a/libunity.so from the APK
  *   lib/libil2cpp.so       lib/armeabi-v7a/libil2cpp.so from the APK
+ *   lib/libxlua.so         lib/armeabi-v7a/libxlua.so from the APK
  *   log.txt                written by the loader
  */
 
@@ -33,12 +34,15 @@
 #include "na_egl.h"
 #include "na_input.h"
 #include "na_looper.h"
+#include "na_suspend.h"
+#include "na_dump.h"
+#include "na_prof.h"
+#include "na_game.h"
+#include "na_gcpark.h"
 #include "na_threads.h"
-#include "na_hud.h"
-#include "na_dxtpatch.h"
-#include "na_filecache.h"
 #include "na_stats.h"
 volatile na_frame_stats na_stats;
+int na_main_thread = 0;
 
 void na_java_tick(void); // na_java.c
 void na_gl_log_memory(void); // na_gles3.c
@@ -126,7 +130,7 @@ int main() {
             sceIoClose(f);
         }
         if (strcmp(old, version) != 0) {
-            sceIoRemove("ux0:data/shader_cache/NARS00001.pack");
+            sceIoRemove("ux0:data/shader_cache/" TITLE_ID ".pack");
             f = sceIoOpen(DATA_PATH "shader_cache_version.txt", SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0777);
             if (f >= 0) {
                 sceIoWrite(f, version, strlen(version));
@@ -134,12 +138,13 @@ int main() {
             }
         }
     }
-    l_info("Ninja Arashi loader starting.");
+    l_info("Flat Zombies loader starting (built " __DATE__ " " __TIME__ ").");
 
     if (!file_exists(DATA_PATH "base.apk"))
         fatal_error("Missing game file:\n%sbase.apk\n\nCopy the game's APK there (renamed to base.apk).", DATA_PATH);
 
     soloader_init_all();
+    na_suspend_probe();
     jni_objects_install();
     l_info("Loader initialized.");
 
@@ -152,8 +157,6 @@ int main() {
     glClear(GL_COLOR_BUFFER_BIT);
     vglSwapBuffers(GL_FALSE);
 
-    na_dxt_patch(); // once: the ETC2 textures in the asset files become DXT5
-
 #ifndef NA_RELEASE
     SceUID wd = sceKernelCreateThread("watchdog", watchdog_thread, 0x10000100 + 10, 0x4000, 0, 0, NULL);
     if (wd >= 0) sceKernelStartThread(wd, 0, NULL);
@@ -164,37 +167,40 @@ int main() {
     na_thread_register("main", (void *)main);
     na_unity_start();
 
+    na_main_thread = sceKernelGetThreadId();
     int frame = 0;
     while (1) {
+        uint64_t frame_t0 = sceKernelGetProcessTimeWide();
+        (void)frame_t0;
         na_input_poll();
         na_looper_tick_main();
         na_java_tick();
         int swaps_before = na_egl_swap_count;
+        na_gc_stress(frame);
+        if (frame == 200) na_dump_classes();
+        if (frame == 250) na_prof_hook_stages();
+        uint64_t port_us = sceKernelGetProcessTimeWide() - frame_t0;
+        (void)port_us;
         int r = na_unity_frame();
 #ifndef NA_RELEASE
         if (frame < 5 || frame % 600 == 0)
         {
             // speed of the last 600 frames, and what the port itself took of them
             static uint64_t t600 = 0;
-            extern volatile uint32_t na_hud_us;
             uint64_t t = sceKernelGetProcessTimeWide();
-            uint32_t hits = 0, kept = na_filecache_kb(&hits);
-            l_info("Frame %d (nativeRender %d, swaps %d): %.1f fps, controls check %u us/frame, asset cache %u KB (%u KB read from it)",
-                   frame, r, na_egl_swap_count, t600 && frame >= 600 ? 600.0e6 / (double)(t - t600) : 0.0,
-                   (unsigned)(na_hud_us / 600), (unsigned)kept, (unsigned)hits);
+            l_info("Frame %d (nativeRender %d, swaps %d): %.1f fps",
+                   frame, r, na_egl_swap_count, t600 && frame >= 600 ? 600.0e6 / (double)(t - t600) : 0.0);
             t600 = t;
-            na_hud_us = 0;
             na_gl_log_memory();
         }
 #endif
-        na_filecache_tick(frame);
         // Unity skips the swap while it has nothing to show: keep the display alive
         if (na_egl_swap_count == swaps_before)
             sceKernelDelayThread(1000);
         if (frame == 0)
             sceIoRemove(DATA_PATH "sound_probe.txt"); // sound setup went fine (see dynlib.c)
-        na_hud_tick(frame);
         frame++;
+        if (frame == 5) log_sync = 0; // started: buffer the log from here on
 #ifndef NA_RELEASE
         uint64_t now_us = sceKernelGetProcessTimeWide();
         // Hitches: frames over 50 ms, with what they spent their time on
@@ -208,6 +214,35 @@ int main() {
                    na_stats.swap_us / 1000, na_stats.finish_us / 1000);
         }
         last_frame_us = now_us;
+#endif
+#ifndef NA_RELEASE
+        // Average and worst frame: the port's work without the wait for the display
+        static uint64_t work_sum = 0, gl_sum = 0, gc_sum = 0, t_start = 0, port_sum = 0, fence_sum = 0, swap_sum = 0;
+        static uint32_t work_max = 0, gc_max = 0, draw_sum = 0, gc_count = 0, n = 0, over = 0;
+        uint32_t work = (uint32_t)(sceKernelGetProcessTimeWide() - frame_t0) - na_stats.wait_us;
+        if (!t_start) t_start = frame_t0;
+        work_sum += work; gl_sum += na_stats.gl_us; gc_sum += na_stats.gc_us;
+        port_sum += port_us; fence_sum += na_stats.finish_us; swap_sum += na_stats.swap_us;
+        draw_sum += na_stats.draws; gc_count += na_stats.gc_n;
+        if (work > work_max) work_max = work;
+        if (na_stats.gc_us > gc_max) gc_max = na_stats.gc_us;
+        if (work > 16667) over++;
+        if (++n == 300) {
+            uint32_t total = (uint32_t)((sceKernelGetProcessTimeWide() - t_start) / 1000);
+            l_info("[PERF] frame %d: %u fps; work %u us average, %u us worst, %u of 300 over 16.7 ms; %u draws in %u us; input and looper %u us, fences %u us, swap %u us; "
+                   "gc %u times, %u us in all, %u us worst", frame, total ? 300000 / total : 0, (unsigned)(work_sum / n),
+                   (unsigned)work_max, (unsigned)over, (unsigned)(draw_sum / n), (unsigned)(gl_sum / n),
+                   (unsigned)(port_sum / n), (unsigned)(fence_sum / n), (unsigned)(swap_sum / n),
+                   (unsigned)gc_count, (unsigned)gc_sum, (unsigned)gc_max);
+            l_info("[PERF] fence waited for: %u frames old", na_stats.fence_age);
+            na_prof_report(n);
+            static float last_game = 0;
+            float game = na_game_time();
+            l_info("[PERF] game clock: %d ms in %u ms", (int)((game - last_game) * 1000), total);
+            last_game = game;
+            work_sum = gl_sum = gc_sum = t_start = port_sum = fence_sum = swap_sum = 0;
+            work_max = gc_max = draw_sum = gc_count = n = over = 0;
+        }
 #endif
         memset((void *)&na_stats, 0, sizeof(na_stats));
     }

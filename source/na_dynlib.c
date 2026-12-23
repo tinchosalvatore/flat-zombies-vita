@@ -45,9 +45,12 @@
 #include <SLES/OpenSLES_Android.h>
 
 #include "na_modules.h"
+#include "na_gcpark.h"
+#include <poll.h>
+#include <sched.h>
+#include <sys/select.h>
 #include "na_threads.h"
 #include "na_stats.h"
-#include "na_filecache.h"
 #include "na_apk.h"
 #include "na_android.h"
 #include "na_egl.h"
@@ -379,13 +382,10 @@ static int truncate_na(const char *path, long len) {
 static int io_trace_left = 300;
 
 static long read_na(int fd, void *buf, size_t n) {
-    long cr;
-    if (na_io_trace_left <= 0 && na_filecache_read(fd, buf, n, &cr)) return cr;
     long pos = na_io_fd_name(fd) ? (long)lseek(fd, 0, SEEK_CUR) : -1;
     uint64_t t0 = sceKernelGetProcessTimeWide();
     long r = read(fd, buf, n);
     na_stats.read_us += (uint32_t)(sceKernelGetProcessTimeWide() - t0);
-    if (pos >= 0) na_filecache_game_read(); // an asset file or the APK: reading ahead waits
     if (r > 0) na_stats.read_kb += (uint32_t)(r / 1024);
     /*
      * A read that stops at the end of a file leaves the Vita's file position
@@ -579,8 +579,8 @@ static int rwlock_init_na(void *lock, const void *attr) {
     rwlock_get(lock);
     return 0;
 }
-static int rwlock_rdlock_na(void *lock) { return pthread_rwlock_rdlock(rwlock_get(lock)); }
-static int rwlock_wrlock_na(void *lock) { return pthread_rwlock_wrlock(rwlock_get(lock)); }
+static int rwlock_rdlock_na(void *lock) { return NA_PARKED(pthread_rwlock_rdlock(rwlock_get(lock))); }
+static int rwlock_wrlock_na(void *lock) { return NA_PARKED(pthread_rwlock_wrlock(rwlock_get(lock))); }
 static int rwlock_unlock_na(void *lock) { return pthread_rwlock_unlock(rwlock_get(lock)); }
 
 static int pthread_kill_na(pthread_t t, int sig) {
@@ -590,7 +590,9 @@ static int pthread_kill_na(pthread_t t, int sig) {
     // stops the world for UnloadUnusedAssets while loading a scene). ESRCH
     // ("no such thread") is a case the GC handles: it skips the thread.
     // Collection is off (GC_DONT_GC), so only Unity's liveness scan sees less.
+    // With the collector on, na_gcpark.c stops the threads instead.
     if (sig == 0) return 0;
+    if (na_gc_enabled()) return na_gc_signal(t, sig);
     static int warned = 0;
     if (warned++ < 4) l_warn("pthread_kill(%p, %d): no signals here, reporting ESRCH", (void *)t, sig);
     return 3; // ESRCH (bionic)
@@ -884,11 +886,10 @@ static unsigned long long strtoull_l_na(const char *s, char **e, int b, void *l)
 static double wcstold_na(const wchar_t *s, wchar_t **e) { return wcstod(s, e); }
 
 /*
- * Environment. GC_DONT_GC: IL2CPP's Boehm GC stops other threads with
- * signals for a collection; there are no signals on the Vita, so the first
- * collection would wait forever. The GC is switched off instead (see
- * docs/NOTES.md); na_modules.c also turns Unity's il2cpp_gc_* calls into
- * no-ops.
+ * Environment. IL2CPP's Boehm GC stops the other threads with signals, which
+ * the Vita lacks; na_gcpark.c does it another way. With "sin_gc.txt" in the
+ * data folder the GC is switched off instead (GC_DONT_GC, and na_modules.c
+ * turns Unity's il2cpp_gc_* calls into no-ops): the heap then only grows.
  */
 #define MAX_ENV 32
 static char *env_names[MAX_ENV];
@@ -982,6 +983,11 @@ static int socket_na(int domain, int type, int protocol) {
     return -1;
 }
 
+// xLua's socket library asks for the reason of a failed lookup
+static int h_errno_na = 1; // HOST_NOT_FOUND
+static int *get_h_errno_na(void) { return &h_errno_na; }
+static const char *hstrerror_na(int e) { return "no network"; }
+
 static int connect_na(int fd, const void *addr, int len) {
     errno = ENETUNREACH;
     return -1;
@@ -1012,7 +1018,7 @@ static pthread_cond_t *futex_bucket(volatile int *addr) {
 }
 
 // Waiters of a bucket are all woken (futex allows spurious wakeups).
-static long futex_na(volatile int *addr, int op, int val, const struct timespec *timeout) {
+static long futex_wait_or_wake(volatile int *addr, int op, int val, const struct timespec *timeout) {
     int cmd = op & 0x7f;
     if (cmd == FUTEX_WAKE || cmd == FUTEX_WAKE_BITSET) {
         pthread_mutex_lock(&futex_lock);
@@ -1084,6 +1090,17 @@ static long futex_na(volatile int *addr, int op, int val, const struct timespec 
     }
     return 0;
 }
+
+static long futex_na(volatile int *addr, int op, int val, const struct timespec *timeout) {
+    return NA_PARKED(futex_wait_or_wake(addr, op, val, timeout));
+}
+
+// Blocking calls, with the thread parked for the garbage collector
+static int usleep_na(useconds_t us) { return NA_PARKED(usleep(us)); }
+static int nanosleep_na(const struct timespec *t, struct timespec *rem) { return NA_PARKED(nanosleep(t, rem)); }
+static int sched_yield_na(void) { return NA_PARKED(sched_yield()); }
+static int poll_na(struct pollfd *f, nfds_t n, int ms) { return NA_PARKED(poll(f, n, ms)); }
+static int select_na(int n, fd_set *r, fd_set *w, fd_set *e, struct timeval *t) { return NA_PARKED(select(n, r, w, e, t)); }
 
 static long syscall_na(long n, long a1, long a2, long a3, long a4, long a5) {
     switch (n) {
@@ -1188,12 +1205,19 @@ so_default_dynlib na_dynlib[] = {
     { "android_set_abort_message", (uintptr_t)&android_set_abort_message_na },
     { "getauxval", (uintptr_t)&getauxval_na },
     { "syscall", (uintptr_t)&syscall_na },
+    { "usleep", (uintptr_t)&usleep_na },
+    { "nanosleep", (uintptr_t)&nanosleep_na },
+    { "sched_yield", (uintptr_t)&sched_yield_na },
+    { "poll", (uintptr_t)&poll_na },
+    { "select", (uintptr_t)&select_na },
     { "sysconf", (uintptr_t)&sysconf_na },
 
     // no network (see getaddrinfo_na)
     { "getaddrinfo", (uintptr_t)&getaddrinfo_na },
     { "freeaddrinfo", (uintptr_t)&freeaddrinfo_na },
     { "gethostbyname", (uintptr_t)&gethostbyname_na },
+    { "__get_h_errno", (uintptr_t)&get_h_errno_na },
+    { "hstrerror", (uintptr_t)&hstrerror_na },
     { "socket", (uintptr_t)&socket_na },
     { "connect", (uintptr_t)&connect_na },
 
@@ -1274,6 +1298,7 @@ so_default_dynlib na_dynlib[] = {
 
     // math
     { "cbrtf", (uintptr_t)&cbrtf },
+    { "coshf", (uintptr_t)&coshf },
     { "hypot", (uintptr_t)&hypot },
     { "hypotf", (uintptr_t)&hypotf },
     { "log2f", (uintptr_t)&log2f },
@@ -1281,6 +1306,9 @@ so_default_dynlib na_dynlib[] = {
     { "modff", (uintptr_t)&modff },
     { "tanhf", (uintptr_t)&tanhf },
     { "div", (uintptr_t)&div_na },
+
+    // ctype
+    { "isdigit", (uintptr_t)&isdigit },
 
     // locale variants
     { "iswalpha_l", (uintptr_t)&iswalpha_l_na },
@@ -1327,7 +1355,7 @@ so_default_dynlib na_dynlib[] = {
 const int na_dynlib_count = sizeof(na_dynlib) / sizeof(na_dynlib[0]);
 
 void na_dynlib_init(void) {
-    setenv_na("GC_DONT_GC", "1", 1);
+    if (!na_gc_enabled()) setenv_na("GC_DONT_GC", "1", 1);
     setenv_na("HOME", DATA_PATH "files", 1);
     setenv_na("TMPDIR", DATA_PATH "cache", 1);
     setenv_na("EXTERNAL_STORAGE", DATA_PATH "external", 1);

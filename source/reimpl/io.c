@@ -49,7 +49,7 @@ static char *fd_names[MAX_TRACK_FD];
 volatile int na_io_trace_left = 0; // 4000 to trace asset I/O again
 
 // the whole path, and a number that changes each time the fd is opened or
-// closed (na_filecache.c keeps what it found out about an open file by it)
+// closed
 static char *fd_paths[MAX_TRACK_FD];
 static uint32_t fd_gens[MAX_TRACK_FD];
 

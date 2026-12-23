@@ -20,6 +20,8 @@
  * docs/NOTES.md).
  */
 
+#include "utils/utils.h"
+#include "na_gcpark.h"
 #include "na_egl.h"
 
 #include <stdio.h>
@@ -267,9 +269,17 @@ EGLBoolean na_eglSwapBuffers(EGLDisplay dpy, EGLSurface surface) {
         na_trace_swap = na_egl_swap_count + 1;
         l_info("[GL] tracing frame %d (L+R+DOWN)", na_trace_swap);
     }
+    // test: with capturas.txt, a screenshot every 150 swaps (each takes a while)
+    static int shots = -1;
+    if (shots < 0) shots = file_exists(DATA_PATH "capturas.txt") ? 1 : 0;
+    if (shots && na_egl_swap_count % 150 == 149) na_gl_screenshot(na_egl_swap_count);
     na_input_draw_cursor();
     uint64_t t0 = sceKernelGetProcessTimeWide();
+    NA_PARK_BEGIN(pk); // waits for the display
     vglSwapBuffers(GL_FALSE);
+    na_park_exit(&pk);
+    void na_gl_frame_sent(int swap);
+    na_gl_frame_sent(na_egl_swap_count);
     na_stats.swap_us += (uint32_t)(sceKernelGetProcessTimeWide() - t0);
     na_egl_swap_count++;
     OK(EGL_TRUE);

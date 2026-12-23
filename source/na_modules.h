@@ -7,7 +7,8 @@
 
 /**
  * @file  na_modules.h
- * @brief The Android libraries of the game (libunity.so, libil2cpp.so) and
+ * @brief The Android libraries of the game (libunity.so, libil2cpp.so,
+ *        libxlua.so) and
  *        the libdl functions that let them find each other.
  */
 
@@ -21,6 +22,7 @@
 typedef enum {
     NA_LIB_UNITY = 0,
     NA_LIB_IL2CPP,
+    NA_LIB_XLUA,
     NA_LIB_COUNT
 } NaLibId;
 

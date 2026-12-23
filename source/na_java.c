@@ -18,6 +18,8 @@
  * call chains like getResources().getConfiguration().locale do not crash.
  */
 
+#include "utils/utils.h"
+#include "na_gcpark.h"
 #include "jni_objects.h"
 #include "na_looper.h"
 
@@ -77,9 +79,7 @@ static int prefs_loaded = 0;
 
 #define PREFS_FILE DATA_PATH "prefs.txt"
 
-static void prefs_load(void) {
-    if (prefs_loaded) return;
-    prefs_loaded = 1;
+static void prefs_read_file(void) {
     FILE *f = fopen(PREFS_FILE, "r");
     if (!f) return;
     char line[4096];
@@ -97,6 +97,34 @@ static void prefs_load(void) {
     }
     fclose(f);
     l_info("[prefs] %d values loaded", n_prefs);
+}
+
+/*
+ * While loading its first scene the game builds the damage sprites (wounds,
+ * holes) on the CPU. That leaves about 50 MB of garbage per second, and with
+ * the garbage collector off the heap runs out. The game writes
+ * disableTextureLoad=1 before that step, and skips the step when it finds
+ * the 1 at the next start (the last one did not get through). So it is always
+ * given the 1 when the collector is off ("sin_gc.txt", see na_gcpark.c).
+ */
+static void prefs_load(void) {
+    if (prefs_loaded) return;
+    prefs_loaded = 1;
+    prefs_read_file();
+    if (na_gc_enabled()) return;
+    static const char key[] = "disableTextureLoad";
+    pref *p = NULL;
+    for (int i = 0; i < n_prefs; i++)
+        if (strcmp(prefs[i].key, key) == 0) p = &prefs[i];
+    if (!p) {
+        if (n_prefs >= MAX_PREFS) return;
+        p = &prefs[n_prefs++];
+        strcpy(p->key, key);
+    }
+    p->type = 'i';
+    free(p->value);
+    p->value = strdup("1");
+    l_info("[prefs] disableTextureLoad=1: damage sprites are not built (no garbage collector)");
 }
 
 /*
@@ -261,6 +289,13 @@ static jvalue prefs_call(const char *name, const jvalue *args, int argc) {
     return r;
 }
 
+// Unity draws from its own thread, on another core; sin_hilo_render.txt: from the main one
+int na_render_thread(void) {
+    static int on = -1;
+    if (on < 0) on = !file_exists(DATA_PATH "sin_hilo_render.txt");
+    return on;
+}
+
 /*
  * Static fields
  */
@@ -319,6 +354,27 @@ static void log_once(const char *cls, const char *name, const char *sig) {
     l_info("[JAVA] default answer for %s.%s%s", cls, name, sig);
 }
 
+// One object per class, for answers without state of their own. Unity asks for the
+// display and the media route every frame and never frees them (local references).
+static jobject shared_object(const char *cls) {
+    static struct { char cls[96]; jobject o; } known[64];
+    static int n = 0;
+    static volatile int lock = 0;
+    while (__sync_lock_test_and_set(&lock, 1)) sceKernelDelayThread(50);
+    jobject o = NULL;
+    for (int i = 0; i < n && !o; i++)
+        if (strcmp(known[i].cls, cls) == 0) o = known[i].o;
+    if (!o) {
+        o = jo_new_object(cls);
+        if (n < 64 && strlen(cls) < sizeof(known[0].cls)) {
+            strcpy(known[n].cls, cls);
+            known[n++].o = o;
+        }
+    }
+    __sync_lock_release(&lock);
+    return o;
+}
+
 // Neutral value for the method's return type
 static jvalue default_return(const char *sig) {
     jvalue r;
@@ -337,7 +393,7 @@ static jvalue default_return(const char *sig) {
         if (n > 2 && n - 2 < sizeof(cname)) {
             memcpy(cname, ret + 1, n - 2);
             cname[n - 2] = 0;
-            r.l = jo_new_object(cname);
+            r.l = shared_object(cname);
         }
     }
     return r;
@@ -568,8 +624,8 @@ jvalue jo_java_call(const char *cls, const char *name, const char *sig,
     } else if (is(name, "getPackageInfo")) {
         jobject pi = jo_new_object("android/content/pm/PackageInfo");
         jo_set_string(pi, "packageName", PACKAGE_NAME);
-        jo_set_string(pi, "versionName", "1.9.3");
-        jo_set_int(pi, "versionCode", 193);
+        jo_set_string(pi, "versionName", "2.0.8");
+        jo_set_int(pi, "versionCode", 599);
         jo_set_long(pi, "firstInstallTime", 1700000000000LL);
         jo_set_long(pi, "lastUpdateTime", 1700000000000LL);
         r.l = pi;
@@ -617,9 +673,18 @@ jvalue jo_java_call(const char *cls, const char *name, const char *sig,
         void *data = na_apk_read(path, &size);
         if (data && strcmp(path, "assets/bin/Data/boot.config") == 0) {
             // Fewer job threads (each one costs real memory here) and smaller
-            // allocator blocks
+            // allocator blocks.
+            // One render thread: vitaGL has a single context. The APK asks for
+            // gfx-threading-mode=4 (native graphics jobs), but libunity looks
+            // at gfx-disable-mt-rendering first and then draws directly on the
+            // main thread (mode 0; read from the code at libunity+0x7ce08c).
+            // Mode 2: a render thread makes all the GL calls
+            int threaded = na_render_thread();
+            char *mode = threaded ? memmem(data, size, "gfx-threading-mode=4", 20) : NULL;
+            if (mode) mode[19] = '2';
             static const char extra[] =
-                "\njob-worker-count=2\n"
+                "\ngfx-disable-mt-rendering=1\n"
+                "job-worker-count=2\n"
                 "background-job-worker-count=1\n"
                 "enlighten-job-worker-count=1\n"
                 "memorysetup-main-allocator-block-size=4194304\n"
@@ -628,12 +693,13 @@ jvalue jo_java_call(const char *cls, const char *name, const char *sig,
                 "memorysetup-gfx-thread-allocator-block-size=2097152\n"
                 "memorysetup-cache-allocator-block-size=1048576\n"
                 "memorysetup-typetree-allocator-block-size=1048576\n";
-            char *grown = realloc(data, size + sizeof(extra));
+            const char *add = extra + (threaded ? strlen("\ngfx-disable-mt-rendering=1") : 0);
+            char *grown = realloc(data, size + strlen(add) + 1);
             if (grown) {
-                memcpy(grown + size, extra, sizeof(extra));
-                size += sizeof(extra) - 1;
+                memcpy(grown + size, add, strlen(add) + 1);
+                size += strlen(add);
                 data = grown;
-                l_info("[JAVA] boot.config: added job-worker and memory settings");
+                l_info("[JAVA] boot.config: added job-worker and memory settings, %s", threaded ? "render thread" : "single-thread rendering");
             }
         }
         l_info("[JAVA] AssetManager.open(%s): %s", n ? n : "?", data ? "found" : "not found");
@@ -709,7 +775,7 @@ jvalue jo_java_call(const char *cls, const char *name, const char *sig,
         }
         l_info("[JAVA] getSystemService(%s)", n ? n : "?");
         free(n);
-        r.l = jo_new_object(c);
+        r.l = shared_object(c);
     } else if (is(name, "getMemoryInfo") && argc >= 1 && args[0].l) {
         jo_set_long(args[0].l, "totalMem", 512LL * 1024 * 1024);
         jo_set_long(args[0].l, "availMem", 160LL * 1024 * 1024);
@@ -722,12 +788,12 @@ jvalue jo_java_call(const char *cls, const char *name, const char *sig,
     } else if (is(name, "isLowRamDevice")) {
         r.z = JNI_FALSE;
     } else if (is(name, "getDefaultDisplay") || is(name, "getDisplay")) {
-        r.l = jo_new_object("android/view/Display");
+        r.l = shared_object("android/view/Display");
     } else if ((is(name, "getSize") || is(name, "getRealSize")) && argc >= 1 && args[0].l) {
         jo_set_int(args[0].l, "x", SCREEN_W);
         jo_set_int(args[0].l, "y", SCREEN_H);
     } else if (is(name, "getMode")) {
-        r.l = jo_new_object("android/view/Display$Mode");
+        r.l = shared_object("android/view/Display$Mode");
     } else if (is(name, "getPhysicalWidth")) {
         r.i = SCREEN_W;
     } else if (is(name, "getPhysicalHeight")) {
@@ -735,7 +801,7 @@ jvalue jo_java_call(const char *cls, const char *name, const char *sig,
     } else if (is(name, "getDisplayId") || is(name, "getModeId")) {
         r.i = 0;
     } else if (is(name, "getResources")) {
-        r.l = jo_new_object("android/content/res/Resources");
+        r.l = shared_object("android/content/res/Resources");
     } else if (is(name, "getConfiguration")) {
         jobject c = jo_new_object("android/content/res/Configuration");
         jo_set_int(c, "orientation", 2);       // landscape
@@ -824,7 +890,7 @@ jvalue jo_java_call(const char *cls, const char *name, const char *sig,
     } else if (is(name, "getName") && strstr(cls, "Class")) {
         r.l = jstr(sc[0] ? sc : cls);
     } else if (is(name, "currentThread")) {
-        r.l = jo_new_object("java/lang/Thread");
+        r.l = shared_object("java/lang/Thread");
     } else if (is(name, "findLibrary") && argc >= 1) {
         // System.loadLibrary name -> path of the .so (na_modules.c knows the game's libraries)
         char *n = jo_jstring_to_utf8((jstring)args[0].l);

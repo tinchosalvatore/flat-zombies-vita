@@ -15,9 +15,6 @@
  */
 
 #include "na_apk.h"
-#include "na_dxtpatch.h"
-
-void na_filecache_drop(void); // na_filecache.c
 
 #include <stdint.h>
 #include <stdio.h>
@@ -317,9 +314,7 @@ static int extract(apk_entry *e, const char *out_path) {
     }
     remove(out_path);
     rename(tmp_path, out_path);
-    na_filecache_drop(); // copies of asset files kept in memory
-    // A fresh copy is known good: no CRC check of it on later starts (it may
-    // be changed: see na_dxtpatch.c, which patches the new copy next start)
+    // A fresh copy is known good: no CRC check of it on later starts
     if (strncmp(e->name, "assets/", 7) == 0) {
         FILE *okf = fopen(CRC_OK_PATH, "a");
         if (okf) {
@@ -327,7 +322,6 @@ static int extract(apk_entry *e, const char *out_path) {
             fclose(okf);
         }
         e->verified = 1;
-        na_dxt_patch_invalidate();
     }
     return 0;
 }

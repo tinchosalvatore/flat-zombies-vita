@@ -38,8 +38,12 @@ static void check_upload(const char *what, GLenum ifmt, GLsizei w, GLsizei h);
 static int blend_on = 0; // GL_BLEND, for the draw trace
 static GLenum blend_f[4] = { GL_ONE, GL_ZERO, GL_ONE, GL_ZERO }; // current blend factors
 static GLuint bound_draw_fb, bound_read_fb; // (screenshot code)
+static void note_cube_fb(GLuint fb, int cube);
 #include "utils/logger.h"
+#include "utils/utils.h"
 #include "na_stats.h"
+#include "na_gcpark.h"
+#include "na_prof.h"
 // Bound 2D textures per unit and texture sizes, for the draw trace
 static GLuint unit_tex[16];
 static int active_unit = 0;
@@ -400,6 +404,7 @@ static int extra_index(GLenum target) {
     return -1;
 }
 
+#define PIXEL_PACK_IDX 2
 #define PIXEL_UNPACK_IDX 3
 extern volatile int na_egl_swap_count;
 extern volatile int na_trace_swap;
@@ -510,6 +515,7 @@ static void *element_buffer(void); // the bound index buffer (needs vitaGL's VAO
 static void *glMapBufferRange_na(GLenum target, GLintptr off, GLsizeiptr len, GLbitfield access) {
     if (TRACING_FRAME()) l_info("[GL] MapBufferRange(0x%x, +%d, %d, access 0x%x)", target, (int)off, (int)len, access);
     note_mapped(target_buffer(target));
+    NA_GEOM(mapped, len);
     {
         vgl_vbo *m = (vgl_vbo *)target_buffer(target);
         if (m && m->last_frame == vgl_framecount && !m->mapped && same_frame_maps++ < 20)
@@ -548,6 +554,7 @@ static GLboolean glUnmapBuffer_na(GLenum target) {
 }
 
 static void glFlushMappedBufferRange_na(GLenum target, GLintptr off, GLsizeiptr len) {
+    NA_GEOM(flushed, len);
     if (target == 0x88EC && upload_logs < 200) { upload_logs++; l_info("[UP] PBO %u: " "FlushMappedBufferRange off %d len %d", extra_bound[PIXEL_UNPACK_IDX], (int)off, (int)len); }
 #define OP(t) glFlushMappedBufferRange(t, off, len)
     WITH_TARGET(target, OP);
@@ -616,6 +623,8 @@ typedef struct {
     GLuint tex;
     GLenum ifmt;
     GLsizei levels, w, h;
+    int small; // 0: as asked, 1: 16 bits, not allocated yet, 2: 16 bits (see "16-bit textures")
+    int dither, kept; // has gradients; bytes counted in keep32_bytes
 } tex_storage;
 
 #define MAX_STORAGE 4096
@@ -686,6 +695,144 @@ static GLint single_channel_ifmt(GLenum ifmt, GLenum unsized) {
 }
 
 static int tex_storage_logged = 0;
+/*
+ * 16-bit textures. The game has about 1400 sprites in RGBA8 and 55 in RGB8,
+ * over 100 MB: with them all of vitaGL's memory was full in the menu, and the
+ * first weapon that was loaded ran out. They are kept as RGBA4444/RGB565,
+ * half the size. Most are flat colors, which are only rounded (dithering put
+ * a pattern on them); smooth gradients (lights, smoke) stay in 32 bits,
+ * up to KEEP32_BUDGET; the rest is dithered. (DXT5 would be a quarter, but most have
+ * sizes that are no power of two, which the GPU cannot use compressed.) The
+ * memory is taken at the first upload, because a render target has to stay
+ * RGBA8 and is only known as such when it is attached. "color32.txt" in the
+ * data folder turns this off.
+ */
+extern int unpack_row_len; // vitaGL, textures.c
+
+static int wants_16bit(GLenum target, GLenum ifmt, GLsizei w, GLsizei h) {
+    static int on = -1;
+    if (on < 0) on = !file_exists(DATA_PATH "color32.txt");
+    return on && target == GL_TEXTURE_2D && (ifmt == 0x8058 || ifmt == 0x8051) && w * h >= 64 * 64;
+}
+
+#define KEEP32_BUDGET (14 * 1024 * 1024)
+static int keep32_bytes = 0;
+static int tex_class_n[3], tex_class_kb[3]; // flat, kept in 32 bits, dithered (log)
+
+// 0: flat colors with edges. 1: smooth gradients, most neighbors that differ do so by a
+// little (lights). 2: detail everywhere (photos, blood), where dithering does not show.
+enum { TEX_FLAT, TEX_SMOOTH, TEX_NOISY };
+static int kind_of(const uint8_t *src, int w, int h, int bpp) {
+    int stride = (unpack_row_len ? unpack_row_len : w) * bpp;
+    int step = h > 256 ? 8 : h > 64 ? 4 : 2;
+    uint32_t soft = 0, hard = 0, all = 0;
+    for (int y = 0; y < h; y += step) {
+        const uint8_t *p = src + (size_t)y * stride;
+        for (int x = 0; x + 1 < w; x++, p += bpp) {
+            if (bpp == 4 && !p[3] && !p[7]) continue;
+            int most = 0;
+            for (int c = 0; c < bpp; c++) {
+                int d = p[c] - p[c + bpp];
+                if (d < 0) d = -d;
+                if (d > most) most = d;
+            }
+            all++;
+            if (most > 10) hard++;
+            else if (most) soft++;
+        }
+    }
+    if (soft * 50 > all && soft > hard * 2) return TEX_SMOOTH;
+    return soft * 8 > all ? TEX_NOISY : TEX_FLAT;
+}
+
+static uint16_t *to_16bit(const uint8_t *src, int w, int h, int bpp, int dither) {
+    static const uint8_t bayer[16] = { 0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5 };
+    uint16_t *out = malloc((size_t)w * h * 2), *d = out;
+    if (!out) return NULL;
+    int stride = (unpack_row_len ? unpack_row_len : w) * bpp;
+    for (int y = 0; y < h; y++, src += stride) {
+        const uint8_t *p = src;
+        for (int x = 0; x < w; x++, p += bpp) {
+            // 0 stays 0 and 255 stays full, whatever the threshold
+            unsigned t = dither ? bayer[(y & 3) * 4 + (x & 3)] * 16 + 7 : 127;
+            if (bpp == 4)
+                *d++ = (uint16_t)(((p[0] * 15 + t) / 255) << 12 | ((p[1] * 15 + t) / 255) << 8 |
+                                  ((p[2] * 15 + t) / 255) << 4 | (p[3] * 15 + t) / 255);
+            else
+                *d++ = (uint16_t)(((p[0] * 31 + t) / 255) << 11 | ((p[1] * 63 + t) / 255) << 5 | (p[2] * 31 + t) / 255);
+        }
+    }
+    return out;
+}
+
+// An upload into such a texture. Returns 0 if it has to go the normal way.
+static int upload_16bit(tex_storage *s, GLint x, GLint y, GLsizei w, GLsizei h, GLenum format, GLenum type, const void *data) {
+    int bpp = s->ifmt == 0x8058 ? 4 : 3;
+    GLenum fmt = bpp == 4 ? GL_RGBA : GL_RGB;
+    GLenum type16 = bpp == 4 ? GL_UNSIGNED_SHORT_4_4_4_4 : GL_UNSIGNED_SHORT_5_6_5;
+    int known = format == fmt && type == GL_UNSIGNED_BYTE;
+    if (known && s->small == 1) {
+        int bytes = s->w * s->h * 4, kind = kind_of(data, w, h, bpp);
+        int keep = kind == TEX_SMOOTH && keep32_bytes + bytes <= KEEP32_BUDGET;
+        int class = kind == TEX_FLAT ? 0 : keep ? 1 : 2;
+        tex_class_n[class]++;
+        tex_class_kb[class] += bytes / 1024;
+        if (kind == TEX_SMOOTH && !keep) l_info("[GL] gradient of %dx%d dithered: no 32-bit budget left", s->w, s->h);
+        s->dither = kind != TEX_FLAT;
+        if (keep) {
+            keep32_bytes += bytes;
+            s->kept = bytes;
+            s->small = 0;
+            glTexImage2D(GL_TEXTURE_2D, 0, fmt, s->w, s->h, 0, fmt, GL_UNSIGNED_BYTE, NULL);
+            return 0;
+        }
+    }
+    uint16_t *px = known ? to_16bit(data, w, h, bpp, s->dither) : NULL;
+    if (!px) {
+        if (s->small == 1) { // nothing there yet: allocate it as asked
+            s->small = 0;
+            glTexImage2D(GL_TEXTURE_2D, 0, fmt, s->w, s->h, 0, fmt, GL_UNSIGNED_BYTE, NULL);
+            return 0;
+        }
+        l_warn("[GL] upload 0x%x/0x%x into 16-bit texture %u skipped", format, type, s->tex);
+        return 1;
+    }
+    int row = unpack_row_len;
+    unpack_row_len = 0;
+    int whole = x == 0 && y == 0 && w == s->w && h == s->h;
+    if (s->small == 1)
+        glTexImage2D(GL_TEXTURE_2D, 0, fmt, s->w, s->h, 0, fmt, type16, whole ? px : NULL);
+    if (s->small == 2 || !whole)
+        glTexSubImage2D(GL_TEXTURE_2D, 0, x, y, w, h, fmt, type16, px);
+    s->small = 2;
+    unpack_row_len = row;
+    free(px);
+    if (s->tex < MAX_TEX_INFO) tex_info[s->tex].fmt = bpp == 4 ? 0x8056 : 0x8D62;
+    return 1;
+}
+
+// Attached to a framebuffer before any upload: a render target, RGBA8
+static void allocate_render_target(GLuint tex) {
+    tex_storage *s = tex ? storage_for(tex, 0) : NULL;
+    if (!s || s->small != 1) return;
+    s->small = 0;
+    GLenum fmt = s->ifmt == 0x8058 ? GL_RGBA : GL_RGB;
+    GLuint before = bound_texture(GL_TEXTURE_2D);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexImage2D(GL_TEXTURE_2D, 0, fmt, s->w, s->h, 0, fmt, GL_UNSIGNED_BYTE, NULL);
+    glBindTexture(GL_TEXTURE_2D, before);
+}
+
+static void glDeleteTextures_na(GLsizei n, const GLuint *ids) {
+    for (int i = 0; i < n; i++) {
+        tex_storage *s = ids[i] ? storage_for(ids[i], 0) : NULL;
+        if (!s) continue;
+        keep32_bytes -= s->kept;
+        s->kept = 0;
+    }
+    glDeleteTextures(n, ids);
+}
+
 static void glTexStorage2D_na(GLenum target, GLsizei levels, GLenum ifmt, GLsizei w, GLsizei h) {
     GLuint tex = bound_texture(target);
     note_texture(target, w, h, ifmt);
@@ -697,6 +844,10 @@ static void glTexStorage2D_na(GLenum target, GLsizei levels, GLenum ifmt, GLsize
         s->levels = levels;
         s->w = w;
         s->h = h;
+        keep32_bytes -= s->kept;
+        s->kept = s->dither = 0;
+        s->small = wants_16bit(target, ifmt, w, h);
+        if (s->small) return;
     }
     GLenum format, type;
     if (!sized_to_unsized(ifmt, &format, &type)) {
@@ -755,7 +906,7 @@ static void glCompressedTexSubImage2D_na(GLenum target, GLint level, GLint x, GL
 /*
  * ETC2 texture cache. vitaGL turns ETC2 into DXT5 on the CPU (decode, then
  * stb_dxt), which made loading slow: a 2048x2048 texture took about 1.8 s.
- * The DXT5 result of each ETC2 texture is kept in ux0:data/ninjaarashi/
+ * The DXT5 result of each ETC2 texture is kept in ux0:data/flatzombies/
  * texcache, named after the CRC32 and size of the ETC2 data; later loads
  * upload it directly (vitaGL only swizzles DXT5 on the GPU).
  */
@@ -1064,6 +1215,10 @@ static void glTexImage2D_na_inner(GLenum target, GLint level, GLint ifmt, GLsize
                             GLenum type, const void *data) {
     if (level > 0) return;
     note_texture(target, w, h, ifmt);
+    if (target == GL_TEXTURE_2D) { // a new texture under an old name
+        tex_storage *s = storage_for(bound_texture(target), 0);
+        if (s) s->small = 0;
+    }
     if (ifmt == 0x8229 /* R8 */ || (ifmt == GL_RED && format == GL_RED)) ifmt = GL_INTENSITY; // see single_channel_ifmt
     glGetError();
     glTexImage2D(target, level, ifmt, w, h, border, format, type, unpack_ptr(data));
@@ -1083,6 +1238,11 @@ static void glTexSubImage2D_na_inner(GLenum target, GLint level, GLint x, GLint 
     if (level > 0) return;
     data = unpack_ptr(data);
     if (!data) return;
+    tex_storage *s = target == GL_TEXTURE_2D ? storage_for(bound_texture(target), 0) : NULL;
+    if (s && s->small && upload_16bit(s, x, y, w, h, format, type, data)) {
+        note_filled(target);
+        return;
+    }
     glTexSubImage2D(target, level, x, y, w, h, format, type, data);
     note_filled(target);
 }
@@ -1139,7 +1299,56 @@ static void check_upload(const char *what, GLenum ifmt, GLsizei w, GLsizei h) {
 #include <malloc.h>
 extern int _newlib_heap_size_user; // main.c
 
+// What vitaGL asked of each of its pools (0 vram, 1 ram, 2 phycont, 3 cdialog,
+// 4 = our heap, when the others are full). Vita3K cannot report free space.
+void *__real_vgl_memalign(size_t alignment, size_t size, int type);
+static volatile uint32_t pool_asked_kb[8], pool_refused[8];
+void *__wrap_vgl_memalign(size_t alignment, size_t size, int type) {
+    void *p = __real_vgl_memalign(alignment, size, type);
+    if (type >= 0 && type < 8) {
+        if (p) __sync_fetch_and_add(&pool_asked_kb[type], (size + 1023) / 1024);
+        else __sync_fetch_and_add(&pool_refused[type], 1);
+    }
+    return p;
+}
+
+static void log_textures(void) {
+    uint32_t kb = 0, n = 0, big = 0;
+    struct { uint32_t f, kb, n; } fmts[12];
+    memset(fmts, 0, sizeof(fmts));
+    for (int i = 0; i < MAX_TEX_INFO; i++) {
+        if (!tex_info[i].w) continue;
+        uint32_t f = tex_info[i].fmt, px = tex_info[i].w * tex_info[i].h;
+        // DXT1/ETC1/ETC2 RGB: 4 bits; other compressed and one-channel: 8; else 32
+        uint32_t bits = f == 0x83F0 || f == 0x83F1 || f == 0x8D64 || f == 0x9274 ? 4
+                      : (f >= 0x83F2 && f <= 0x83F3) || (f >= 0x9270 && f <= 0x9279) || (f >= 0x93B0 && f <= 0x93DD) ||
+                        f == 0x8229 || f == 0x1903 || f == 0x1906 || f == 0x1909 ? 8
+                      : f == 0x8D62 || f == 0x8056 || f == 0x8057 ? 16 : 32;
+        uint32_t k = (uint32_t)((uint64_t)px * bits / 8 / 1024);
+        kb += k;
+        n++;
+        if (k >= 1024) big++;
+        int j = 0;
+        while (j < 12 && fmts[j].f && fmts[j].f != f) j++;
+        if (j < 12) { fmts[j].f = f; fmts[j].kb += k; fmts[j].n++; }
+    }
+    l_info("[MEM] flat textures %d (%d KB), kept in 32 bits %d (%d KB), dithered %d (%d KB); %d KB of 32 bits now",
+           tex_class_n[0], tex_class_kb[0], tex_class_n[1], tex_class_kb[1], tex_class_n[2], tex_class_kb[2], keep32_bytes / 1024);
+    l_info("[MEM] textures seen: %u, about %u KB (%u of 1 MB or more); vitaGL took vram %u, ram %u, phycont %u, "
+           "cdialog %u, HEAP %u KB (refused %u/%u/%u/%u/%u)", (unsigned)n, (unsigned)kb, (unsigned)big,
+           (unsigned)pool_asked_kb[0], (unsigned)pool_asked_kb[1], (unsigned)pool_asked_kb[2], (unsigned)pool_asked_kb[3],
+           (unsigned)pool_asked_kb[4], (unsigned)pool_refused[0], (unsigned)pool_refused[1], (unsigned)pool_refused[2],
+           (unsigned)pool_refused[3], (unsigned)pool_refused[4]);
+    char line[256];
+    int o = 0;
+    line[0] = 0;
+    for (int j = 0; j < 12 && fmts[j].f && o < 220; j++)
+        o += snprintf(line + o, sizeof(line) - o, " 0x%x: %u in %u KB;", (unsigned)fmts[j].f, (unsigned)fmts[j].n, (unsigned)fmts[j].kb);
+    l_info("[MEM] by format:%s", line);
+}
+
 void na_gl_log_memory(void) {
+    log_textures();
     // newlib heap: what is handed out (uordblks) of the heap grown so far (arena)
     struct mallinfo mi = mallinfo();
     l_info("[MEM] heap: %u KB used, %u KB free in arena, %u KB never touched; vram %u KB free, vgl ram %u KB, phycont %u KB",
@@ -1307,9 +1516,27 @@ static void glFramebufferTexture2D_na(GLenum target, GLenum attachment, GLenum t
     if (!na_first_color_target && tex) na_first_color_target = tex;
     if (textarget != GL_TEXTURE_2D) {
         static int warned = 0;
-        if (warned++ < 8) l_warn("glFramebufferTexture2D: target 0x%x not supported", textarget);
+        if (warned++ < 8) l_warn("glFramebufferTexture2D: target 0x%x not supported, drawn to a scratch texture", textarget);
+        // Reflection probes draw to cube map faces, which vitaGL cannot do. Without a
+        // color texture the framebuffer has no GXM target and the next draw crashes.
+        static GLuint scratch = 0;
+        static GLsizei scratch_size = 0;
+        tex_storage *s = tex ? storage_for(tex, 0) : NULL;
+        GLsizei size = s && s->w > 128 ? s->w : 128;
+        if (!scratch) glGenTextures(1, &scratch);
+        if (size > scratch_size) {
+            GLuint before = bound_texture(GL_TEXTURE_2D);
+            glBindTexture(GL_TEXTURE_2D, scratch);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, size, size, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+            glBindTexture(GL_TEXTURE_2D, before);
+            scratch_size = size;
+        }
+        note_cube_fb(target == 0x8CA8 ? bound_read_fb : bound_draw_fb, 1);
+        glFramebufferTexture2D(target, attachment, GL_TEXTURE_2D, scratch, 0);
         return;
     }
+    note_cube_fb(target == 0x8CA8 ? bound_read_fb : bound_draw_fb, 0);
+    allocate_render_target(tex);
     glFramebufferTexture2D(target, attachment, textarget, tex, level);
     note_filled_id(tex);
 }
@@ -1705,11 +1932,56 @@ static uint32_t max_index(const void *p, GLsizei count, GLenum type) {
 static float pos_lo[3], pos_hi[3]; // vertex position range of the last checked draw
 static void ring_record(int count, uint32_t last);
 
+/*
+ * Cube map faces as render targets: vitaGL has none. Unity uses them for the
+ * reflection of the sky when a scene loads (some modes only: Defense,
+ * Hospital), which this 2D game never shows, so what is drawn there is skipped.
+ */
+static GLuint cube_fbs[16];
+static void note_cube_fb(GLuint fb, int cube) {
+    int free_slot = -1;
+    for (int i = 0; i < 16; i++) {
+        if (cube_fbs[i] == fb && fb) {
+            if (!cube) cube_fbs[i] = 0;
+            return;
+        }
+        if (!cube_fbs[i] && free_slot < 0) free_slot = i;
+    }
+    if (cube && fb && free_slot >= 0) cube_fbs[free_slot] = fb;
+}
+static int is_cube_fb(GLuint fb) {
+    if (!fb) return 0;
+    for (int i = 0; i < 16; i++)
+        if (cube_fbs[i] == fb) return 1;
+    return 0;
+}
+static int drawing_to_cube(void) { return is_cube_fb(bound_draw_fb); }
+
+// With a pixel pack buffer bound, data is an offset into it; vitaGL takes it as an address
+static void glReadPixels_na(GLint x, GLint y, GLsizei w, GLsizei h, GLenum format, GLenum type, void *data) {
+    static int logged = 0;
+    vgl_vbo *b = (vgl_vbo *)extra_bound[PIXEL_PACK_IDX];
+    int cube = is_cube_fb(bound_read_fb);
+    if (logged++ < 12)
+        l_info("[GL] glReadPixels(%dx%d, 0x%x, 0x%x) to %s %p%s", w, h, format, type, b ? "buffer" : "memory", data,
+               cube ? ", cube map: zeros" : "");
+    uint32_t channels = format == GL_RGBA ? 4 : format == GL_RGB ? 3 : format == 0x8227 ? 2 : 1;
+    uint32_t bytes = type == GL_FLOAT ? 4 : type == 0x140B || type == 0x8D61 ? 2 : 1; // half floats
+    uint32_t size = (uint32_t)w * h * channels * bytes;
+    if (b) {
+        if (!b->ptr || (uintptr_t)data + size > (uint32_t)b->size) return;
+        data = (uint8_t *)b->ptr + (uintptr_t)data;
+    }
+    if (!data) return;
+    if (cube || (type != GL_UNSIGNED_BYTE && bytes > 1)) memset(data, 0, size); // floats: not supported by vitaGL
+    else glReadPixels(x, y, w, h, format, type, data);
+}
+
 static int check_draw(GLsizei count, GLenum type, const void *indices, GLint base, GLint first, int elements,
                       char *desc, size_t desc_size) {
     if (count <= 0) return 0;
     if (desc_size) desc[0] = 0;
-    if (!program_ok()) return 0;
+    if (!program_ok() || drawing_to_cube()) return 0;
     // no shadows: a 2D game on a small screen, and the pass cost GPU time
     if (cur_program < MAX_PROGS && prog_shadow[cur_program]) return 0;
     check_empty_textures();
@@ -2028,6 +2300,7 @@ static void draw_cut(GLenum mode, GLsizei count, GLenum type, const void *idx, G
 static void glDrawElements_na(GLenum mode, GLsizei count, GLenum type, const void *indices) {
     char desc[96];
     draw_no++;
+    NA_GEOM(indices, count);
     if (!check_draw(count, type, indices, 0, 0, 1, desc, sizeof(desc))) return;
     int t = trace_this_draw();
     if (t) traced("DrawElements", desc);
@@ -2043,6 +2316,7 @@ static void glDrawElements_na(GLenum mode, GLsizei count, GLenum type, const voi
 static void glDrawElementsBaseVertex_na(GLenum mode, GLsizei count, GLenum type, const void *indices, GLint base) {
     char desc[96];
     draw_no++;
+    NA_GEOM(indices, count);
     if (!check_draw(count, type, indices, base, 0, 1, desc, sizeof(desc))) return;
     int t = trace_this_draw();
     if (t) traced("DrawElementsBaseVertex", desc);
@@ -2061,6 +2335,7 @@ static void glDrawElementsBaseVertex_na(GLenum mode, GLsizei count, GLenum type,
 static void glDrawElementsInstanced_na(GLenum mode, GLsizei count, GLenum type, const void *indices, GLsizei n) {
     char desc[96];
     draw_no++;
+    NA_GEOM(indices, count);
     if (!check_draw(count, type, indices, 0, 0, 1, desc, sizeof(desc))) return;
     int t = trace_this_draw();
     if (t) traced("DrawElementsInstanced", desc);
@@ -2087,13 +2362,38 @@ static void glDrawElementsInstancedBaseVertex_na(GLenum mode, GLsizei count, GLe
  * was still drawing from the frame before: long streaks of stretched
  * triangles across the level, most with many particles on screen.
  * vitaGL sends a frame's draws to the GPU when the frame is swapped, so a
- * fence from an earlier frame is waited for with glFinish (all submitted
- * work done); one from the current frame has nothing submitted yet that
+ * fence from an earlier frame waits for the scenes of that frame (vitaGL counts
+ * the finished ones in query_fence). Waiting for all submitted work instead
+ * kept the CPU idle while the GPU drew: 34 ms per frame in a crowded level.
+ * One from the current frame has nothing submitted yet that
  * Unity could be overwriting from an earlier frame, and counts as signaled.
  */
 extern SceGxmContext *gxm_context; // vitaGL gxm.c
 typedef struct { int swap; int done; } na_fence;
 static int fence_waits = 0;
+extern SceGxmNotification query_fence; // vitaGL buffers.c: value = scenes sent, *address = scenes done
+static uint32_t frame_scenes[16];      // scenes sent by the end of each of the last frames
+
+// After the swap of frame number `swap`
+void na_gl_frame_sent(int swap) { frame_scenes[swap & 15] = query_fence.value; }
+
+static void wait_for_frame(int swap) {
+    if (na_egl_swap_count - swap > 15) return; // vitaGL never has that many in flight
+    uint32_t scenes = frame_scenes[swap & 15];
+    uint64_t t0 = sceKernelGetProcessTimeWide();
+    if ((int32_t)(*query_fence.address - scenes) >= 0) return;
+    NA_PARK_BEGIN(pk);
+    while ((int32_t)(*query_fence.address - scenes) < 0) {
+        sceKernelDelayThread(100);
+        if (sceKernelGetProcessTimeWide() - t0 > 1000000) {
+            static int warned = 0;
+            if (warned++ < 3) l_warn("[GL] the GPU did not report frame %d: waiting for everything", swap);
+            sceGxmFinish(gxm_context);
+            break;
+        }
+    }
+    na_park_exit(&pk);
+}
 
 static void *glFenceSync_na(GLenum cond, GLbitfield flags) {
     na_fence *f = malloc(sizeof(*f));
@@ -2107,12 +2407,12 @@ static int fence_wait(na_fence *f) {
     if (!f || f->done) return 1;
     if (f->swap < na_egl_swap_count) {
         uint64_t t0 = sceKernelGetProcessTimeWide();
-        // The GPU's work of the frames before. Not vitaGL's glFinish:
-        // that ends the scene being drawn and goes on in a
+        // Not vitaGL's glFinish: that ends the scene being drawn and goes on in a
         // new one (a second pass over the screen each frame, and without
         // STORE_DEPTH_STENCIL an empty depth buffer for the rest of the
         // frame: what the black blocks under the hills hide showed again).
-        sceGxmFinish(gxm_context);
+        wait_for_frame(f->swap);
+        na_stats.fence_age = na_egl_swap_count - f->swap;
         na_stats.finish_us += (uint32_t)(sceKernelGetProcessTimeWide() - t0);
         f->done = 1;
         fence_waits++;
@@ -2173,6 +2473,14 @@ typedef struct {
 #define S(n, s) { #n, (void *)&s##_stub }
 #define HIDE(n) { #n, NULL }
 
+// Draw calls, counted and timed for the [PERF] log line
+static void glDrawArrays_t(GLenum mode, GLint first, GLsizei count) { uint64_t t = sceKernelGetProcessTimeWide(); glDrawArrays_na(mode, first, count); na_stats.draws++; na_stats.gl_us += (uint32_t)(sceKernelGetProcessTimeWide() - t); }
+static void glDrawArraysInstanced_t(GLenum mode, GLint first, GLsizei count, GLsizei n) { uint64_t t = sceKernelGetProcessTimeWide(); glDrawArraysInstanced_na(mode, first, count, n); na_stats.draws++; na_stats.gl_us += (uint32_t)(sceKernelGetProcessTimeWide() - t); }
+static void glDrawElements_t(GLenum mode, GLsizei count, GLenum type, const void *indices) { uint64_t t = sceKernelGetProcessTimeWide(); glDrawElements_na(mode, count, type, indices); na_stats.draws++; na_stats.gl_us += (uint32_t)(sceKernelGetProcessTimeWide() - t); }
+static void glDrawElementsBaseVertex_t(GLenum mode, GLsizei count, GLenum type, const void *indices, GLint base) { uint64_t t = sceKernelGetProcessTimeWide(); glDrawElementsBaseVertex_na(mode, count, type, indices, base); na_stats.draws++; na_stats.gl_us += (uint32_t)(sceKernelGetProcessTimeWide() - t); }
+static void glDrawElementsInstanced_t(GLenum mode, GLsizei count, GLenum type, const void *indices, GLsizei n) { uint64_t t = sceKernelGetProcessTimeWide(); glDrawElementsInstanced_na(mode, count, type, indices, n); na_stats.draws++; na_stats.gl_us += (uint32_t)(sceKernelGetProcessTimeWide() - t); }
+static void glDrawElementsInstancedBaseVertex_t(GLenum mode, GLsizei count, GLenum type, const void *indices, GLsizei instances, GLint basevertex) { uint64_t t = sceKernelGetProcessTimeWide(); glDrawElementsInstancedBaseVertex_na(mode, count, type, indices, instances, basevertex); na_stats.draws++; na_stats.gl_us += (uint32_t)(sceKernelGetProcessTimeWide() - t); }
+
 static const gl_entry gl_table[] = {
     E(glGetString), E(glGetStringi), E(glGetIntegerv), E(glGetInteger64v), E(glGetFloatv), E(glGetBooleanv),
     E(glCreateShader), E(glShaderSource), E(glGetProgramiv),
@@ -2183,7 +2491,7 @@ static const gl_entry gl_table[] = {
     E(glCompressedTexSubImage2D), E(glGetTexLevelParameteriv), E(glGetTexLevelParameterfv),
     E(glGetTexParameteriv), E(glGetInternalformativ),
     E(glClearColor), E(glClearDepthf), E(glClearStencil),
-    E(glClearBufferfv), E(glClearBufferiv), E(glClearBufferuiv), E(glClearBufferfi),
+    E(glReadPixels), E(glDeleteTextures), E(glClearBufferfv), E(glClearBufferiv), E(glClearBufferuiv), E(glClearBufferfi),
     E(glDrawBuffers), E(glInvalidateFramebuffer), E(glRenderbufferStorageMultisample),
     { "glRenderbufferStorageMultisampleEXT", (void *)&glRenderbufferStorageMultisample_na },
     { "glRenderbufferStorageMultisampleIMG", (void *)&glRenderbufferStorageMultisample_na },
@@ -2198,21 +2506,21 @@ static const gl_entry gl_table[] = {
     E(glCullFace), E(glFrontFace), E(glEnable), E(glDisable), E(glColorMask), E(glActiveTexture), E(glBindTexture), E(glBlendFunc), E(glBlendFuncSeparate), E(glColorMaski), E(glBlendEquationi), E(glBlendEquationSeparatei),
     E(glBlendFuncSeparatei),
     E(glVertexAttribIPointer), E(glUniform1uiv), E(glUniform2uiv), E(glUniform3uiv), E(glUniform4uiv),
-    E(glGetUniformiv), E(glDrawElementsInstancedBaseVertex),
-    { "glDrawElementsInstancedBaseVertexEXT", (void *)&glDrawElementsInstancedBaseVertex_na },
-    { "glDrawElementsInstancedBaseVertexOES", (void *)&glDrawElementsInstancedBaseVertex_na },
-    E(glDrawArrays), E(glDrawArraysInstanced), E(glDrawElements), E(glDrawElementsBaseVertex),
-    E(glDrawElementsInstanced), E(glUseProgram), E(glLinkProgram), E(glDeleteProgram), E(glCreateProgram), E(glAttachShader), E(glDeleteShader), E(glCompileShader), E(glBindFramebuffer),
+    E(glGetUniformiv), { "glDrawElementsInstancedBaseVertex", (void *)&glDrawElementsInstancedBaseVertex_t },
+    { "glDrawElementsInstancedBaseVertexEXT", (void *)&glDrawElementsInstancedBaseVertex_t },
+    { "glDrawElementsInstancedBaseVertexOES", (void *)&glDrawElementsInstancedBaseVertex_t },
+    { "glDrawArrays", (void *)&glDrawArrays_t }, { "glDrawArraysInstanced", (void *)&glDrawArraysInstanced_t }, { "glDrawElements", (void *)&glDrawElements_t }, { "glDrawElementsBaseVertex", (void *)&glDrawElementsBaseVertex_t },
+    { "glDrawElementsInstanced", (void *)&glDrawElementsInstanced_t }, E(glUseProgram), E(glLinkProgram), E(glDeleteProgram), E(glCreateProgram), E(glAttachShader), E(glDeleteShader), E(glCompileShader), E(glBindFramebuffer),
     E(glBindAttribLocation), E(glGetUniformLocation), E(glUniform4fv), E(glUniformMatrix4fv), E(glUniform1i),
     E(glBindBuffer), E(glBindBufferBase), E(glBindBufferRange), E(glDeleteBuffers), E(glBufferData), E(glBufferSubData), E(glMapBufferRange),
     { "glMapBufferRangeEXT", (void *)&glMapBufferRange_na }, E(glUnmapBuffer),
     { "glUnmapBufferOES", (void *)&glUnmapBuffer_na }, E(glFlushMappedBufferRange),
     { "glFlushMappedBufferRangeEXT", (void *)&glFlushMappedBufferRange_na }, E(glGetBufferParameteriv),
     E(glCopyBufferSubData),
-    { "glDrawElementsBaseVertexEXT", (void *)&glDrawElementsBaseVertex_na },
-    { "glDrawElementsBaseVertexOES", (void *)&glDrawElementsBaseVertex_na },
-    { "glDrawArraysInstancedEXT", (void *)&glDrawArraysInstanced_na },
-    { "glDrawElementsInstancedEXT", (void *)&glDrawElementsInstanced_na },
+    { "glDrawElementsBaseVertexEXT", (void *)&glDrawElementsBaseVertex_t },
+    { "glDrawElementsBaseVertexOES", (void *)&glDrawElementsBaseVertex_t },
+    { "glDrawArraysInstancedEXT", (void *)&glDrawArraysInstanced_t },
+    { "glDrawElementsInstancedEXT", (void *)&glDrawElementsInstanced_t },
     E(glFenceSync), E(glClientWaitSync), E(glWaitSync), E(glDeleteSync), E(glIsSync), E(glGetSynciv),
 
     // Program binaries lose vitaGL's attribute bindings: let Unity compile from source
@@ -2278,19 +2586,49 @@ static void log_lookup(const char *name, const char *how) {
     l_info("[GL] %s: %s", name, how);
 }
 
+/*
+ * Start-up test without a shader compiler (sin_shaders.txt, see glutil.c):
+ * programs look fine to Unity, but nothing that needs one reaches vitaGL.
+ */
+static int ns_zero(void) { return 0; }
+static int ns_minus_one(void) { return -1; }
+static void ns_glGetProgramiv(GLuint p, GLenum pname, GLint *v) {
+    *v = pname == GL_LINK_STATUS || pname == 0x8B83 /* VALIDATE_STATUS */;
+}
+static void ns_glGetShaderiv(GLuint s, GLenum pname, GLint *v) { *v = pname == GL_COMPILE_STATUS; }
+
+static void *no_shader_func(const char *n) {
+    static const char *const prefixes[] = {
+        "glUniform", "glProgramUniform", "glGetActive", "glGetUniformiv", "glUseProgram", "glLinkProgram",
+        "glCompileShader", "glBindAttribLocation", "glBlitFramebuffer", "glGenerateMipmap",
+    };
+    if (!strcmp(n, "glGetProgramiv")) return (void *)&ns_glGetProgramiv;
+    if (!strcmp(n, "glGetShaderiv")) return (void *)&ns_glGetShaderiv;
+    if (!strcmp(n, "glGetUniformLocation") || !strcmp(n, "glGetAttribLocation")) return (void *)&ns_minus_one;
+    if (!strncmp(n, "glDraw", 6) && strncmp(n, "glDrawBuffers", 13) != 0) return (void *)&ns_zero;
+    for (unsigned i = 0; i < sizeof(prefixes) / sizeof(prefixes[0]); i++)
+        if (!strncmp(n, prefixes[i], strlen(prefixes[i]))) return (void *)&ns_zero;
+    return NULL;
+}
+
 void *na_gl_get_proc(const char *name) {
     if (!name || (strncmp(name, "gl", 2) != 0 && strncmp(name, "egl", 3) != 0))
         return NULL;
+    extern int gl_no_shaders; // glutil.c
+    if (gl_no_shaders) {
+        void *f = no_shader_func(name);
+        if (f) return f;
+    }
     for (int i = 0; i < N_GL_TABLE; i++) {
         if (strcmp(name, gl_table[i].name) == 0) {
             log_lookup(name, gl_table[i].func ? "loader" : "hidden");
-            return gl_table[i].func;
+            return na_prof_gl(name, gl_table[i].func);
         }
     }
     if (strncmp(name, "egl", 3) == 0) return NULL;
     void *f = vglGetProcAddress(name);
     log_lookup(name, f ? "vitaGL" : "MISSING");
-    return f;
+    return na_prof_gl(name, f);
 }
 
 /*
@@ -2478,7 +2816,7 @@ static void dump_ring_to(FILE *f) {
     }
 }
 
-// Writes the recent draws to ux0:data/ninjaarashi/glitch_<frame>.txt
+// Writes the recent draws to ux0:data/flatzombies/glitch_<frame>.txt
 static void dump_ring_file(const char *why) {
     if (!ring || !ring_n) return;
     char path[96];

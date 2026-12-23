@@ -12,6 +12,7 @@
 
 #include <string.h>
 #include <malloc.h>
+#include "na_threads.h"
 #include <psp2/kernel/clib.h>
 
 void *sceClibMemclr(void *dst, size_t len) {
@@ -128,6 +129,14 @@ void *mmap(void *addr, size_t length, int prot, int flags, int fd, off_t offs) {
         mappings[slot].n_gone = 0;
     }
     unlock();
+
+    // Big blocks are always logged: they are what fills the heap
+    if (length >= 4 * 1024 * 1024) {
+        struct mallinfo mi = mallinfo();
+        l_info("[MEM] mmap %u KB from %p: heap %u KB used", (unsigned)(length / 1024),
+               __builtin_return_address(0), (unsigned)(mi.uordblks / 1024));
+        na_log_stack("mmap");
+    }
 
     if (fd >= 0) {
         off_t old = lseek(fd, 0, SEEK_CUR);
