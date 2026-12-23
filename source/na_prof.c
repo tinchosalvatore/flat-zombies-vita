@@ -1,5 +1,6 @@
 #include "na_prof.h"
 #include "na_modules.h"
+#include "na_sample.h"
 #include "na_stats.h"
 #include "utils/logger.h"
 #include "utils/utils.h"
@@ -50,12 +51,24 @@ void *na_prof_intercept(const char *symbol) {
  */
 #define MAX_STAGES 192
 typedef struct { void *type, *managed; void (**native)(void); void *condition; int children; } loop_system;
-static struct { void (*real)(void); char name[48]; uint64_t us; uint32_t n, worst; } stages[MAX_STAGES];
+static struct { void (*real)(void); char name[48]; uint64_t us, cpu; uint32_t n, worst, watch; } stages[MAX_STAGES];
 static int n_stages = 0;
 
+static uint64_t my_cpu(void) {
+    SceKernelThreadInfo info;
+    info.size = sizeof(info);
+    return sceKernelGetThreadInfo(sceKernelGetThreadId(), &info) < 0 ? 0 : (uint64_t)info.runClocks;
+}
+
 static void run_stage(int i) {
+    // Rendering: also how much of it the thread really ran (the rest it waited)
+    uint64_t c0 = stages[i].watch ? my_cpu() : 0;
     uint64_t t0 = sceKernelGetProcessTimeWide();
+    na_sample_stage_sp = (uintptr_t)__builtin_frame_address(0);
+    na_sample_stage = (uintptr_t)stages[i].real;
     stages[i].real();
+    na_sample_stage = 0;
+    if (stages[i].watch) stages[i].cpu += my_cpu() - c0;
     uint32_t t = (uint32_t)(sceKernelGetProcessTimeWide() - t0);
     stages[i].us += t;
     stages[i].n++;
@@ -99,6 +112,7 @@ void na_prof_hook_stages(void) {
         if (!na_module_for_addr((uintptr_t)*s[i].native)) continue;
         stages[n_stages].real = *s[i].native;
         if (s[i].type) strncpy(stages[n_stages].name, class_name(from_type(s[i].type)), sizeof(stages[0].name) - 1);
+        stages[n_stages].watch = strcmp(stages[n_stages].name, "FinishFrameRendering") == 0;
         *s[i].native = thunks[n_stages++];
     }
     l_info("[PROF] %d engine stages of %d entries timed", n_stages, count);
@@ -177,7 +191,9 @@ static void report_gl(int frames) {
     // With 4400 calls per frame the timing itself slows the game: one report in four
     static int reports = 0;
     int was = na_gl_timing;
-    na_gl_timing = ++reports % 4 == 3;
+    static int wanted = -1;
+    if (wanted < 0) wanted = file_exists(DATA_PATH "medir_gl.txt");
+    na_gl_timing = wanted && ++reports % 4 == 3;
     if (!was) return;
     last_gl = -1;
     uint64_t all = 0;
@@ -218,9 +234,10 @@ static void report_stages(int frames) {
         l_info("[STAGE] %6u us, worst %6u, %4u calls/100 frames: %s (U+%x)", (unsigned)(stages[best].us / frames),
                (unsigned)stages[best].worst, stages[best].n * 100 / frames, stages[best].name,
                (unsigned)((uintptr_t)stages[best].real - na_libs[NA_LIB_UNITY].load_addr));
+        if (stages[best].cpu) l_info("[STAGE]        of those, %u us running", (unsigned)(stages[best].cpu / frames));
         stages[best].us = 0;
     }
-    for (int i = 0; i < n_stages; i++) stages[i].us = stages[i].n = stages[i].worst = 0;
+    for (int i = 0; i < n_stages; i++) stages[i].cpu = stages[i].us = stages[i].n = stages[i].worst = 0;
 }
 
 void na_prof_report(int frames) {

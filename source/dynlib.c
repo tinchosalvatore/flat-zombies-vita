@@ -13,6 +13,7 @@
  * @brief Resolving dynamic imports of the .so.
  */
 
+#include "na_tune.h"
 #include <string.h>
 #include <vitaGL.h>
 #include "utils/logger.h"
@@ -411,7 +412,7 @@ so_default_dynlib default_dynlib[] = {
         { "scalbnf", (uintptr_t)&scalbnf },
         { "sin", (uintptr_t)&sin },
         { "sincos", (uintptr_t)&sincos },
-        { "sincosf", (uintptr_t)&sincosf },
+        { "sincosf", (uintptr_t)&na_sincosf },
         { "sinf", (uintptr_t)&sinf },
         { "sinh", (uintptr_t)&sinh },
         { "sinhf", (uintptr_t)&sinhf },
@@ -464,8 +465,8 @@ so_default_dynlib default_dynlib[] = {
         { "memcmp", (uintptr_t)&memcmp },
         { "memcpy", (uintptr_t)&sceClibMemcpy },
         { "memmem", (uintptr_t)&memmem },
-        { "memmove", (uintptr_t)&memmove },
-        { "memset", (uintptr_t)&memset },
+        { "memmove", (uintptr_t)&sceClibMemmove },
+        { "memset", (uintptr_t)&sceClibMemset },
         { "mmap", (uintptr_t)&mmap },
         { "__mmap2", (uintptr_t)&mmap },
         { "munmap", (uintptr_t)&munmap },
@@ -918,6 +919,7 @@ so_default_dynlib default_dynlib[] = {
         { "uncompress", (uintptr_t)&uncompress },
 };
 
+#include "na_count.h"
 // Unity-specific entries (na_dynlib.c) take precedence over this table.
 extern so_default_dynlib na_dynlib[];
 extern const int na_dynlib_count;
@@ -933,6 +935,8 @@ static void build_merged(void) {
         merged[merged_count++] = na_dynlib[i];
     for (int i = 0; i < n_default; i++)
         merged[merged_count++] = default_dynlib[i];
+    for (int i = 0; i < merged_count; i++)
+        merged[i].func = na_count_wrap(merged[i].symbol, merged[i].func);
 }
 
 void *na_dynlib_lookup(const char *symbol) {

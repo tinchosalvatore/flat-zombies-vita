@@ -50,6 +50,7 @@
 #include <sched.h>
 #include <sys/select.h>
 #include "na_threads.h"
+#include "na_sync.h"
 #include "na_stats.h"
 #include "na_apk.h"
 #include "na_android.h"
@@ -1007,35 +1008,16 @@ static int connect_na(int fd, const void *addr, int len) {
 #define FUTEX_WAKE_BITSET 10
 #define FUTEX_CLOCK_REALTIME 256
 
-#define FUTEX_BUCKETS 64
-
-static pthread_mutex_t futex_lock = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t futex_cond[FUTEX_BUCKETS];
-static int futex_ready = 0;
-
-static pthread_cond_t *futex_bucket(volatile int *addr) {
-    return &futex_cond[(((uintptr_t)addr) >> 2) % FUTEX_BUCKETS];
-}
-
-// Waiters of a bucket are all woken (futex allows spurious wakeups).
 static long futex_wait_or_wake(volatile int *addr, int op, int val, const struct timespec *timeout) {
     int cmd = op & 0x7f;
-    if (cmd == FUTEX_WAKE || cmd == FUTEX_WAKE_BITSET) {
-        pthread_mutex_lock(&futex_lock);
-        pthread_cond_broadcast(futex_bucket(addr));
-        pthread_mutex_unlock(&futex_lock);
-        return val;
-    }
+    if (cmd == FUTEX_WAKE || cmd == FUTEX_WAKE_BITSET) return na_futex_wake(addr, val);
     if (cmd != FUTEX_WAIT && cmd != FUTEX_WAIT_BITSET) {
         l_warn("futex: op %d not supported", op);
         errno = ENOSYS;
         return -1;
     }
-
-    // Deadline in process time (microseconds), 0 = none
-    uint64_t start = sceKernelGetProcessTimeWide(), deadline = 0;
+    int64_t rel_us = 0; // 0 = no timeout
     if (timeout) {
-        int64_t rel_us;
         if (cmd == FUTEX_WAIT) {
             rel_us = (int64_t)timeout->tv_sec * 1000000LL + timeout->tv_nsec / 1000;
         } else if (op & FUTEX_CLOCK_REALTIME) {
@@ -1044,55 +1026,33 @@ static long futex_wait_or_wake(volatile int *addr, int op, int val, const struct
             rel_us = (int64_t)(timeout->tv_sec - now.tv_sec) * 1000000LL + (timeout->tv_nsec - now.tv_nsec) / 1000;
         } else {
             // absolute CLOCK_MONOTONIC, which is process time here
-            rel_us = (int64_t)timeout->tv_sec * 1000000LL + timeout->tv_nsec / 1000 - (int64_t)start;
+            rel_us = (int64_t)timeout->tv_sec * 1000000LL + timeout->tv_nsec / 1000 - (int64_t)sceKernelGetProcessTimeWide();
         }
         if (rel_us <= 0) {
             errno = ETIMEDOUT;
             return -1;
         }
-        deadline = start + rel_us;
     }
-
-    pthread_mutex_lock(&futex_lock);
     if (*addr != val) {
-        pthread_mutex_unlock(&futex_lock);
         errno = EAGAIN;
         return -1;
     }
-    // Wait in slices of at most 4 ms and look at the value in between, so a
-    // lost wakeup costs 4 ms instead of a hang (returning early is allowed).
-    // The slice's deadline uses newlib's CLOCK_REALTIME, the clock
-    // pthread_cond_timedwait measures against.
+    na_park pk;
+    __asm__ volatile("stmia %0, {r4-r11}" : : "r"(pk.regs) : "memory");
+    na_park_enter(&pk);
     na_thread_wait_begin(timeout ? "futex(t)" : "futex", (const void *)addr, val);
-    int timed_out = 0;
-    while (1) {
-        uint64_t now_us = sceKernelGetProcessTimeWide();
-        if (deadline && now_us >= deadline) {
-            timed_out = 1;
-            break;
-        }
-        uint64_t slice = 4000;
-        if (deadline && deadline - now_us < slice) slice = deadline - now_us;
-        struct timespec abs;
-        clock_gettime(CLOCK_REALTIME, &abs);
-        abs.tv_nsec += (long)(slice % 1000000) * 1000;
-        abs.tv_sec += slice / 1000000 + abs.tv_nsec / 1000000000L;
-        abs.tv_nsec %= 1000000000L;
-        int r = pthread_cond_timedwait(futex_bucket(addr), &futex_lock, &abs);
-        if (r != ETIMEDOUT) break;   // woken
-        if (*addr != val) break;     // changed without a wake we saw
-    }
+    int r = na_futex_wait(addr, val, (uint64_t)rel_us);
     na_thread_wait_end();
-    pthread_mutex_unlock(&futex_lock);
-    if (timed_out) {
-        errno = ETIMEDOUT;
+    na_park_exit(&pk);
+    if (r) {
+        errno = r;
         return -1;
     }
     return 0;
 }
 
 static long futex_na(volatile int *addr, int op, int val, const struct timespec *timeout) {
-    return NA_PARKED(futex_wait_or_wake(addr, op, val, timeout));
+    return futex_wait_or_wake(addr, op, val, timeout);
 }
 
 // Blocking calls, with the thread parked for the garbage collector
@@ -1276,6 +1236,10 @@ so_default_dynlib na_dynlib[] = {
     { "pthread_rwlock_wrlock", (uintptr_t)&rwlock_wrlock_na },
     { "pthread_rwlock_unlock", (uintptr_t)&rwlock_unlock_na },
     { "pthread_kill", (uintptr_t)&pthread_kill_na },
+    { "pthread_key_create", (uintptr_t)&na_key_create },
+    { "pthread_key_delete", (uintptr_t)&na_key_delete },
+    { "pthread_getspecific", (uintptr_t)&na_getspecific },
+    { "pthread_setspecific", (uintptr_t)&na_setspecific },
 
     // signals
     { "sigaction", (uintptr_t)&sigaction_na },
@@ -1361,9 +1325,6 @@ void na_dynlib_init(void) {
     setenv_na("EXTERNAL_STORAGE", DATA_PATH "external", 1);
     setenv_na("ANDROID_ROOT", "/system", 1);
     setenv_na("ANDROID_DATA", "/data", 1);
-    for (int i = 0; i < FUTEX_BUCKETS; i++)
-        pthread_cond_init(&futex_cond[i], NULL);
-    futex_ready = 1;
     sceKernelCreateLwMutex(&rwlock_init_lock, "rwlock_init", 0, 0, NULL);
     rwlock_init_lock_ready = 1;
 }

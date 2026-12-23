@@ -255,7 +255,7 @@ static void *thread_tramp(void *p) {
     free(p);
     na_thread_register("pthread", (void *)t.start);
     void *r = t.start(t.param);
-    na_park_thread_done();
+
     return r;
 }
 

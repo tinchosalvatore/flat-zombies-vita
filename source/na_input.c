@@ -113,6 +113,13 @@ static uint32_t read_buttons(void) {
     if (combo && !trace_combo) na_trace_request = 1;
 #endif
     trace_combo = combo;
+    // L+R+UP: the scene's resolution, 960 > 720 > 640 > 960
+    extern volatile int na_scene_change;
+    static int size_combo = 0;
+    int size = (b & (SCE_CTRL_LTRIGGER | SCE_CTRL_RTRIGGER | SCE_CTRL_UP)) ==
+               (SCE_CTRL_LTRIGGER | SCE_CTRL_RTRIGGER | SCE_CTRL_UP);
+    if (size && !size_combo) na_scene_change = 1;
+    size_combo = size;
     // L+R+SELECT is the watchdog's core dump combo: no touches for it
     if ((b & (SCE_CTRL_LTRIGGER | SCE_CTRL_RTRIGGER | SCE_CTRL_SELECT)) ==
         (SCE_CTRL_LTRIGGER | SCE_CTRL_RTRIGGER | SCE_CTRL_SELECT))
@@ -290,6 +297,9 @@ static void add_finger(touch_point *now, int *n, int id, float x, float y) {
  */
 #define AIM_MIN_X 300
 static float aim_x = 700, aim_y = 300;
+// The game aims the gun at a point. From the bottom edge, further down brings the point
+// towards the player: steeper, for zombies on the floor nearby, as a finger would
+static float aim_slide = 0;
 
 static float stick(int v) { // dead zone, then finer near the center
     float d = (v - 128) / 127.0f;
@@ -309,17 +319,25 @@ static void play_controls(uint32_t b, touch_point *now, int *n) {
     cursor_until = 0;
     if (dx || dy) {
         aim_x += dx;
+        if (dy < 0 && aim_slide > 0) { // up again: first back the same way
+            aim_slide += dy;
+            dy = aim_slide < 0 ? aim_slide : 0;
+        }
         aim_y += dy;
+        if (aim_y > SCREEN_H - 10) aim_slide += aim_y - (SCREEN_H - 10);
         if (aim_x < AIM_MIN_X) aim_x = AIM_MIN_X;
         if (aim_x > SCREEN_W - 10) aim_x = SCREEN_W - 10;
         if (aim_y < 10) aim_y = 10;
         if (aim_y > SCREEN_H - 10) aim_y = SCREEN_H - 10;
-        if (!(b & SCE_CTRL_RTRIGGER)) na_game_aim(aim_x, aim_y);
+        if (aim_slide > aim_x - AIM_MIN_X) aim_slide = aim_x - AIM_MIN_X;
+        if (aim_slide < 0) aim_slide = 0;
+        if (!(b & SCE_CTRL_RTRIGGER)) na_game_aim(aim_x - aim_slide, aim_y);
     } else if (*n > 0 && now[0].x > AIM_MIN_X) { // aimed by touch: go on from there
         aim_x = now[0].x;
         aim_y = now[0].y;
+        aim_slide = 0;
     }
-    if (b & SCE_CTRL_RTRIGGER) add_finger(now, n, 200, aim_x, aim_y);
+    if (b & SCE_CTRL_RTRIGGER) add_finger(now, n, 200, aim_x - aim_slide, aim_y);
     float lx = stick(last_pad.lx);
     if (game.can_move) {
         if ((b & SCE_CTRL_LEFT) || lx < -0.2f) add_finger(now, n, 202, 88, 468);

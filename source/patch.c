@@ -21,6 +21,7 @@
 #include <string.h>
 
 #include "na_modules.h"
+#include "na_tune.h"
 #include "utils/logger.h"
 
 /*
@@ -46,8 +47,27 @@ static void small_command_buffer(void) {
     else l_error("[PATCH] command buffer: the write did not take, left at 32 MB");
 }
 
+/*
+ * LoadingFirstScene gives the first scene 10 seconds (I+b80384: movt r7, #0x4120, 10.0f) and then
+ * shows "error #142" and asks to install the game again. Here the scene takes a little longer and
+ * loads all the same: 600 seconds (0x4416). An error that isn't the clock's is still shown.
+ */
+static void patient_first_scene(void) {
+    static const uint32_t old = 0xE3447120, new = 0xE3447416;
+    uint32_t *at = (uint32_t *)((uintptr_t)na_libs[NA_LIB_IL2CPP].load_addr + 0xb80384);
+    if (!na_libs[NA_LIB_IL2CPP].loaded || *at != old) {
+        l_warn("[PATCH] first scene's time limit: not the expected code, left alone");
+        return;
+    }
+    kuKernelCpuUnrestrictedMemcpy(at, &new, 4);
+    if (*(volatile uint32_t *)at == old && ku_compat_emulated()) *at = new;
+    l_info("[PATCH] first scene's time limit: %s", *(volatile uint32_t *)at == new ? "600 s" : "the write did not take");
+}
+
 void so_patch(void) {
     small_command_buffer();
+    patient_first_scene();
+    na_tune_early();
     for (int i = 0; i < NA_LIB_COUNT; i++)
         if (na_libs[i].loaded) so_flush_caches(&na_libs[i].mod);
 }

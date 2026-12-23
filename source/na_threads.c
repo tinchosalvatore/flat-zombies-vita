@@ -20,6 +20,7 @@
 
 #include "na_modules.h"
 #include "na_threads.h"
+#include "na_sync.h"
 #include "utils/logger.h"
 
 #define MAX_THREADS 128
@@ -48,8 +49,7 @@ typedef struct {
     uintptr_t wait_addr;
     int wait_val;
     uint64_t wait_since;
-    uint32_t chain[CHAIN];
-    int chain_n;
+    uintptr_t wait_sp;
 } thr_slot;
 
 static thr_slot slots[MAX_THREADS];
@@ -107,22 +107,35 @@ static int scan_stack(uintptr_t from, uintptr_t to, uint32_t *out, int max) {
 }
 
 void na_thread_wait_begin(const char *what, const void *addr, int val) {
-    thr_slot *s = find_slot(sceKernelGetThreadId());
+    // On every wait of every thread: only notes; na_threads_report looks at the stack
+    na_self_t *self = na_self();
+    thr_slot *s = self->slot;
+    if (!s) s = self->slot = find_slot(sceKernelGetThreadId());
     if (!s) return;
     s->wait_what = what;
     s->wait_addr = (uintptr_t)addr;
     s->wait_val = val;
     s->wait_since = sceKernelGetProcessTimeWide();
-    uintptr_t sp = (uintptr_t)__builtin_frame_address(0);
-    uintptr_t top = s->stack_hi && sp < s->stack_hi ? s->stack_hi : sp + 4096;
-    if (top > sp + 4096) top = sp + 4096;
-    s->chain_n = scan_stack(sp, top, s->chain, CHAIN);
+    s->wait_sp = (uintptr_t)__builtin_frame_address(0);
     __sync_synchronize();
     s->waiting = 1;
 }
 
+uintptr_t na_thread_wait_sp(SceUID tid) {
+    thr_slot *s = find_slot(tid);
+    return s && s->waiting ? s->wait_sp : 0;
+}
+
+int na_thread_stack(SceUID tid, uintptr_t *lo, uintptr_t *hi) {
+    thr_slot *s = find_slot(tid);
+    if (!s || !s->stack_lo) return 0;
+    *lo = s->stack_lo;
+    *hi = s->stack_hi;
+    return 1;
+}
+
 void na_thread_wait_end(void) {
-    thr_slot *s = find_slot(sceKernelGetThreadId());
+    thr_slot *s = na_self()->slot;
     if (s) s->waiting = 0;
 }
 
@@ -169,8 +182,12 @@ void na_threads_report(void) {
                             s->wait_what ? s->wait_what : "wait", (unsigned)s->wait_addr, s->wait_val,
                             s->wait_addr ? *(volatile int *)s->wait_addr : 0,
                             (unsigned)((now - s->wait_since) / 1000));
-            for (int k = 0; k < s->chain_n && len < (int)sizeof(line) - 16; k++)
-                len += snprintf(line + len, sizeof(line) - len, " %s", fmt_addr(s->chain[k], a, sizeof(a)));
+            uintptr_t top = s->stack_hi && s->wait_sp < s->stack_hi ? s->stack_hi : s->wait_sp + 4096;
+            if (top > s->wait_sp + 4096) top = s->wait_sp + 4096;
+            uint32_t chain[CHAIN];
+            int chain_n = scan_stack(s->wait_sp, top, chain, CHAIN);
+            for (int k = 0; k < chain_n && len < (int)sizeof(line) - 16; k++)
+                len += snprintf(line + len, sizeof(line) - len, " %s", fmt_addr(chain[k], a, sizeof(a)));
         } else if (s->stack_lo) {
             // not in a futex: code addresses on its stack, outermost first
             uint32_t found[64];
@@ -188,7 +205,7 @@ void na_threads_report(void) {
 }
 
 // A return address follows a BL/BLX (il2cpp is ARM, libunity ARM and Thumb)
-static int is_return_address(uint32_t v) {
+int na_is_return_address(uint32_t v) {
     if (v & 1) {
         if (v < UNITY_LO + 5 || v >= UNITY_HI) return 0;
         const uint16_t *t = (const uint16_t *)(v - 1);
@@ -215,7 +232,7 @@ void na_log_stack(const char *what) {
     int n = 0, o = 0;
     for (uintptr_t p = sp & ~3u; p + 4 <= top && n < 64; p += 4) {
         uint32_t a = *(volatile uint32_t *)p;
-        if (is_return_address(a)) v[n++] = a;
+        if (na_is_return_address(a)) v[n++] = a;
     }
     line[0] = 0;
     for (int i = 0; i < n; i++) {

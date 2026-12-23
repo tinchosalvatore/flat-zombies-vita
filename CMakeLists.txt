@@ -113,6 +113,10 @@ set(SOURCES
     source/na_game.c
     source/na_menu.c
     source/na_prof.c
+    source/na_count.c
+    source/na_sync.c
+    source/na_sample.c
+    source/na_tune.c
     source/na_aaudio.c
     source/na_android.c
     source/na_apk.c

@@ -259,6 +259,14 @@ EGLBoolean na_eglSwapBuffers(EGLDisplay dpy, EGLSurface surface) {
     // frame trace requested with L+R+DOWN: this frame's draws were logged
     extern volatile int na_trace_swap;
     extern volatile int na_trace_request;
+    static int trace_at = -2; // test: traza.txt has the number of the frame to trace
+    if (trace_at == -2) {
+        trace_at = -1;
+        FILE *f = fopen(DATA_PATH "traza.txt", "r");
+        if (f && fscanf(f, "%d", &trace_at) != 1) trace_at = -1;
+        if (f) fclose(f);
+    }
+    if (na_egl_swap_count == trace_at) na_trace_request = 1;
     if (na_egl_swap_count == na_trace_swap) {
         na_gl_screenshot(na_egl_swap_count);
         na_trace_swap = -1;
@@ -277,6 +285,8 @@ EGLBoolean na_eglSwapBuffers(EGLDisplay dpy, EGLSurface surface) {
     uint64_t t0 = sceKernelGetProcessTimeWide();
     NA_PARK_BEGIN(pk); // waits for the display
     vglSwapBuffers(GL_FALSE);
+    void na_scene_frame_end(int swap);
+    na_scene_frame_end(na_egl_swap_count);
     na_park_exit(&pk);
     void na_gl_frame_sent(int swap);
     na_gl_frame_sent(na_egl_swap_count);

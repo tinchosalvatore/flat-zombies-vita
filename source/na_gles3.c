@@ -34,16 +34,28 @@
 #include "na_shaders.h"
 
 static void glBindFramebuffer_na(GLenum target, GLuint fb); // with the screenshot code at the end
+static void glViewport_na(GLint x, GLint y, GLsizei w, GLsizei h);
+static void glScissor_na(GLint x, GLint y, GLsizei w, GLsizei h);
 static void check_upload(const char *what, GLenum ifmt, GLsizei w, GLsizei h);
 static int blend_on = 0; // GL_BLEND, for the draw trace
 static GLenum blend_f[4] = { GL_ONE, GL_ZERO, GL_ONE, GL_ZERO }; // current blend factors
 static GLuint bound_draw_fb, bound_read_fb; // (screenshot code)
+static void leave_direct(void);
+static void set_target(GLuint fb, GLuint tex);
+static int is_scene_texture(GLuint tex);
+static void size_scene_texture(GLuint tex);
+static void apply_areas(void);
+static int screen_is_done(void);
+static int is_last_copy(void);
+static void glClear_na(GLbitfield mask);
 static void note_cube_fb(GLuint fb, int cube);
 #include "utils/logger.h"
 #include "utils/utils.h"
 #include "na_stats.h"
 #include "na_gcpark.h"
 #include "na_prof.h"
+#include "na_count.h"
+#include "na_sample.h"
 // Bound 2D textures per unit and texture sizes, for the draw trace
 static GLuint unit_tex[16];
 static int active_unit = 0;
@@ -625,6 +637,7 @@ typedef struct {
     GLsizei levels, w, h;
     int small; // 0: as asked, 1: 16 bits, not allocated yet, 2: 16 bits (see "16-bit textures")
     int dither, kept; // has gradients; bytes counted in keep32_bytes
+    int scene_w; // the scene's texture: the width it really has (see na_scene_w), 0 as asked
 } tex_storage;
 
 #define MAX_STORAGE 4096
@@ -846,6 +859,7 @@ static void glTexStorage2D_na(GLenum target, GLsizei levels, GLenum ifmt, GLsize
         s->h = h;
         keep32_bytes -= s->kept;
         s->kept = s->dither = 0;
+        s->scene_w = 0;
         s->small = wants_16bit(target, ifmt, w, h);
         if (s->small) return;
     }
@@ -1124,11 +1138,11 @@ static void glClearStencil_na(GLint s) {
 static void glClearBufferfv_na(GLenum buffer, GLint drawbuffer, const GLfloat *v) {
     if (buffer == GL_COLOR_) {
         glClearColor(v[0], v[1], v[2], v[3]);
-        glClear(GL_COLOR_BUFFER_BIT);
+        glClear_na(GL_COLOR_BUFFER_BIT);
         glClearColor(clear_color[0], clear_color[1], clear_color[2], clear_color[3]);
     } else if (buffer == GL_DEPTH_) {
         glClearDepthf(v[0]);
-        glClear(GL_DEPTH_BUFFER_BIT);
+        glClear_na(GL_DEPTH_BUFFER_BIT);
         glClearDepthf(clear_depth);
     }
 }
@@ -1136,7 +1150,7 @@ static void glClearBufferfv_na(GLenum buffer, GLint drawbuffer, const GLfloat *v
 static void glClearBufferiv_na(GLenum buffer, GLint drawbuffer, const GLint *v) {
     if (buffer == GL_STENCIL_) {
         glClearStencil(v[0]);
-        glClear(GL_STENCIL_BUFFER_BIT);
+        glClear_na(GL_STENCIL_BUFFER_BIT);
         glClearStencil(clear_stencil);
     }
 }
@@ -1151,7 +1165,7 @@ static void glClearBufferuiv_na(GLenum buffer, GLint drawbuffer, const GLuint *v
 static void glClearBufferfi_na(GLenum buffer, GLint drawbuffer, GLfloat depth, GLint stencil) {
     glClearDepthf(depth);
     glClearStencil(stencil);
-    glClear(GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+    glClear_na(GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
     glClearDepthf(clear_depth);
     glClearStencil(clear_stencil);
 }
@@ -1472,6 +1486,7 @@ static void glRenderbufferStorageMultisample_na(GLenum target, GLsizei samples, 
 
 static void glFramebufferRenderbuffer_na(GLenum target, GLenum attachment, GLenum rbtarget, GLuint rb) {
     rb_info *r = rb_for(rb, 0);
+    if (target != 0x8CA8) leave_direct();
     TRACE("glFramebufferRenderbuffer(0x%x, rb %u%s)", attachment, rb, r && r->tex ? " as texture" : "");
     if (r && r->tex) {
         glFramebufferTexture2D(target, attachment, GL_TEXTURE_2D, r->tex, 0);
@@ -1537,7 +1552,12 @@ static void glFramebufferTexture2D_na(GLenum target, GLenum attachment, GLenum t
     }
     note_cube_fb(target == 0x8CA8 ? bound_read_fb : bound_draw_fb, 0);
     allocate_render_target(tex);
+    GLuint fb = target == 0x8CA8 ? bound_read_fb : bound_draw_fb;
+    if (target != 0x8CA8) leave_direct();
+    if (is_scene_texture(tex)) size_scene_texture(tex);
     glFramebufferTexture2D(target, attachment, textarget, tex, level);
+    if (fb) set_target(fb, tex);
+    apply_areas();
     note_filled_id(tex);
 }
 
@@ -1981,7 +2001,7 @@ static int check_draw(GLsizei count, GLenum type, const void *indices, GLint bas
                       char *desc, size_t desc_size) {
     if (count <= 0) return 0;
     if (desc_size) desc[0] = 0;
-    if (!program_ok() || drawing_to_cube()) return 0;
+    if (!program_ok() || drawing_to_cube() || is_last_copy()) return 0;
     // no shadows: a 2D game on a small screen, and the pass cost GPU time
     if (cur_program < MAX_PROGS && prog_shadow[cur_program]) return 0;
     check_empty_textures();
@@ -2377,6 +2397,21 @@ static uint32_t frame_scenes[16];      // scenes sent by the end of each of the 
 // After the swap of frame number `swap`
 void na_gl_frame_sent(int swap) { frame_scenes[swap & 15] = query_fence.value; }
 
+// How much the GPU works: looked at every 3 ms by the sampler thread (na_sample.c)
+static volatile uint32_t gpu_polls = 0, gpu_busy = 0;
+void na_gl_gpu_poll(void) {
+    if (!query_fence.address) return;
+    gpu_polls++;
+    if ((int32_t)(*query_fence.address - query_fence.value) < 0) gpu_busy++;
+}
+void na_gl_gpu_report(int frames) {
+    static uint32_t scenes = 0;
+    l_info("[GPU] busy %u%% of the time, %u scenes per 100 frames", gpu_polls ? (unsigned)(gpu_busy * 100 / gpu_polls) : 0,
+           (unsigned)((query_fence.value - scenes) * 100 / frames));
+    scenes = query_fence.value;
+    gpu_polls = gpu_busy = 0;
+}
+
 static void wait_for_frame(int swap) {
     if (na_egl_swap_count - swap > 15) return; // vitaGL never has that many in flight
     uint32_t scenes = frame_scenes[swap & 15];
@@ -2476,7 +2511,7 @@ typedef struct {
 // Draw calls, counted and timed for the [PERF] log line
 static void glDrawArrays_t(GLenum mode, GLint first, GLsizei count) { uint64_t t = sceKernelGetProcessTimeWide(); glDrawArrays_na(mode, first, count); na_stats.draws++; na_stats.gl_us += (uint32_t)(sceKernelGetProcessTimeWide() - t); }
 static void glDrawArraysInstanced_t(GLenum mode, GLint first, GLsizei count, GLsizei n) { uint64_t t = sceKernelGetProcessTimeWide(); glDrawArraysInstanced_na(mode, first, count, n); na_stats.draws++; na_stats.gl_us += (uint32_t)(sceKernelGetProcessTimeWide() - t); }
-static void glDrawElements_t(GLenum mode, GLsizei count, GLenum type, const void *indices) { uint64_t t = sceKernelGetProcessTimeWide(); glDrawElements_na(mode, count, type, indices); na_stats.draws++; na_stats.gl_us += (uint32_t)(sceKernelGetProcessTimeWide() - t); }
+static void glDrawElements_t(GLenum mode, GLsizei count, GLenum type, const void *indices) { na_count_this_thread(1); na_sample_render_thread(); uint64_t t = sceKernelGetProcessTimeWide(); glDrawElements_na(mode, count, type, indices); na_stats.draws++; na_stats.gl_us += (uint32_t)(sceKernelGetProcessTimeWide() - t); }
 static void glDrawElementsBaseVertex_t(GLenum mode, GLsizei count, GLenum type, const void *indices, GLint base) { uint64_t t = sceKernelGetProcessTimeWide(); glDrawElementsBaseVertex_na(mode, count, type, indices, base); na_stats.draws++; na_stats.gl_us += (uint32_t)(sceKernelGetProcessTimeWide() - t); }
 static void glDrawElementsInstanced_t(GLenum mode, GLsizei count, GLenum type, const void *indices, GLsizei n) { uint64_t t = sceKernelGetProcessTimeWide(); glDrawElementsInstanced_na(mode, count, type, indices, n); na_stats.draws++; na_stats.gl_us += (uint32_t)(sceKernelGetProcessTimeWide() - t); }
 static void glDrawElementsInstancedBaseVertex_t(GLenum mode, GLsizei count, GLenum type, const void *indices, GLsizei instances, GLint basevertex) { uint64_t t = sceKernelGetProcessTimeWide(); glDrawElementsInstancedBaseVertex_na(mode, count, type, indices, instances, basevertex); na_stats.draws++; na_stats.gl_us += (uint32_t)(sceKernelGetProcessTimeWide() - t); }
@@ -2499,7 +2534,7 @@ static const gl_entry gl_table[] = {
     E(glGetRenderbufferParameteriv), E(glBindRenderbuffer), E(glRenderbufferStorage),
     E(glFramebufferRenderbuffer), E(glDeleteRenderbuffers), E(glFramebufferTexture2D), E(glFramebufferTexture),
     { "glFramebufferTextureEXT", (void *)&glFramebufferTexture_na }, { "glFramebufferTextureOES", (void *)&glFramebufferTexture_na },
-    E(glCheckFramebufferStatus), E(glBlitFramebuffer),
+    E(glCheckFramebufferStatus), E(glBlitFramebuffer), E(glViewport), E(glScissor), E(glClear),
     E(glTexParameteri), E(glTexParameterf), E(glTexParameteriv), E(glSamplerParameteri), E(glSamplerParameterf),
     E(glTexImage2D), E(glTexSubImage2D), E(glCompressedTexImage2D), E(glGenerateMipmap),
     { "glGenerateMipmapOES", (void *)&glGenerateMipmap_na }, { "glGenerateMipmapEXT", (void *)&glGenerateMipmap_na },
@@ -2640,10 +2675,156 @@ GLuint na_first_color_target = 0;
 #define first_color_target na_first_color_target
 static GLuint bound_draw_fb = 0, bound_read_fb = 0;
 
+/*
+ * The game draws each frame three times over: the scene into a texture of its own (100 to 300
+ * draws), that texture and the interface into a second one, and the second one onto the screen.
+ * The GPU was busy 95-100% of the time in fights, so two of the three are made cheaper:
+ *
+ * - The scene's texture is smaller (720x408 by default) and is enlarged when it is copied. Unity
+ *   goes on thinking it is 960x544: the viewport and scissor of what is drawn there are scaled.
+ *   The interface and the menus are drawn after that, at full size.
+ *   resolucion.txt has another width (960, 720 or 640); L+R+UP goes through them.
+ * - The second one isn't used: what goes to it is drawn on the screen, and the last copy is left
+ *   out (sin_directo.txt puts both back).
+ *
+ * Making the screen's own buffer smaller, tried before, left the two textures as they were: it
+ * gained nothing for the same number of draws, and it broke the menus.
+ */
+int na_scene_w = 720, na_scene_h = 408;
+int na_direct = 1;
+volatile int na_scene_change = 0;
+int na_scene_change_at = 0; // test: second number in resolucion.txt, the frame to change at
+
+static struct { GLuint fb, tex; } targets[32]; // what each framebuffer draws to
+static int direct_used = 0; // this frame, something meant for the second texture went to the screen
+static int direct_now = 0;  // the framebuffer bound for drawing is the screen in its place
+static GLint area_view[4] = { 0, 0, 960, 544 }, area_cut[4] = { 0, 0, 960, 544 };
+static int areas_scaled = 0;
+
+static GLuint target_of(GLuint fb) {
+    if (fb)
+        for (int i = 0; i < 32; i++)
+            if (targets[i].fb == fb) return targets[i].tex;
+    return 0;
+}
+
+static int full_screen_texture(GLuint tex) {
+    tex_storage *s = tex ? storage_for(tex, 0) : NULL;
+    return s && s->w == 960 && s->h == 544;
+}
+
+static int is_scene_texture(GLuint tex) {
+    return tex && tex != first_color_target && full_screen_texture(tex);
+}
+
+static void set_target(GLuint fb, GLuint tex) {
+    int at = -1;
+    for (int i = 0; i < 32; i++) {
+        if (targets[i].fb == fb) { at = i; break; }
+        if (at < 0 && (!targets[i].fb || !targets[i].tex)) at = i;
+    }
+    if (at < 0) {
+        l_warn("[GL] more than 32 framebuffers: %u drawn as it comes", fb);
+        return;
+    }
+    targets[at].fb = fb;
+    targets[at].tex = tex;
+}
+
+// The scene's texture at the size in use. The format stays the one it was asked with.
+static void size_scene_texture(GLuint tex) {
+    tex_storage *s = storage_for(tex, 0);
+    GLenum format, type;
+    if (!s || s->scene_w == na_scene_w || !sized_to_unsized(s->ifmt, &format, &type)) return;
+    if (!s->scene_w && na_scene_w == 960) return; // as it was made
+    s->scene_w = na_scene_w;
+    GLuint before = bound_texture(GL_TEXTURE_2D);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexImage2D(GL_TEXTURE_2D, 0, single_channel_ifmt(s->ifmt, format), na_scene_w, na_scene_h, 0, format, type, NULL);
+    glBindTexture(GL_TEXTURE_2D, before);
+    l_info("[GL] scene texture %u: %dx%d", tex, na_scene_w, na_scene_h);
+}
+
+static void scaled(const GLint a[4], GLint r[4]) {
+    for (int i = 0; i < 2; i++) {
+        int to = i ? na_scene_h : na_scene_w, from = i ? 544 : 960;
+        r[i] = areas_scaled ? a[i] * to / from : a[i];
+        r[i + 2] = areas_scaled ? ((a[i] + a[i + 2]) * to + from - 1) / from - r[i] : a[i + 2];
+    }
+}
+static void apply_areas(void) {
+    int now = na_scene_w != 960 && is_scene_texture(target_of(bound_draw_fb));
+    if (!now && !areas_scaled) return;
+    areas_scaled = now;
+    GLint r[4];
+    scaled(area_view, r);
+    glViewport(r[0], r[1], r[2], r[3]);
+    scaled(area_cut, r);
+    glScissor(r[0], r[1], r[2], r[3]);
+}
+static void glViewport_na(GLint x, GLint y, GLsizei w, GLsizei h) {
+    GLint r[4], a[4] = { x, y, w, h };
+    memcpy(area_view, a, sizeof(a));
+    scaled(a, r);
+    glViewport(r[0], r[1], r[2], r[3]);
+}
+static void glScissor_na(GLint x, GLint y, GLsizei w, GLsizei h) {
+    GLint r[4], a[4] = { x, y, w, h };
+    memcpy(area_cut, a, sizeof(a));
+    scaled(a, r);
+    glScissor(r[0], r[1], r[2], r[3]);
+}
+
 static void glBindFramebuffer_na(GLenum target, GLuint fb) {
-    if (target == GL_FRAMEBUFFER || target == 0x8CA9) bound_draw_fb = fb; // DRAW_FRAMEBUFFER
-    if (target == GL_FRAMEBUFFER || target == 0x8CA8) bound_read_fb = fb; // READ_FRAMEBUFFER
-    glBindFramebuffer(target, fb);
+    if (target == GL_FRAMEBUFFER || target == 0x8CA8) { // READ_FRAMEBUFFER
+        bound_read_fb = fb;
+        glBindFramebuffer(0x8CA8, fb);
+    }
+    if (target == 0x8CA8) return;
+    bound_draw_fb = fb;
+    GLuint tex = target_of(fb);
+    direct_now = na_direct && tex && tex == first_color_target && full_screen_texture(tex);
+    glBindFramebuffer(0x8CA9, direct_now ? 0 : fb);
+    apply_areas();
+}
+
+// The framebuffer itself is about to be changed: it has to be the one bound
+static void leave_direct(void) {
+    if (!direct_now) return;
+    direct_now = 0;
+    glBindFramebuffer(0x8CA9, bound_draw_fb);
+}
+
+// The screen already has this frame: neither cleared nor drawn over with the second texture
+static int screen_is_done(void) { return direct_used && bound_draw_fb == 0; }
+
+static int is_last_copy(void) {
+    if (direct_now) direct_used = 1;
+    return screen_is_done() && unit_tex[0] == first_color_target;
+}
+
+static void glClear_na(GLbitfield mask) {
+    if (screen_is_done()) return;
+    if (direct_now) direct_used = 1;
+    glClear(mask);
+}
+
+// After the swap
+void na_scene_frame_end(int swap) {
+    direct_used = 0;
+    if (!na_scene_change && !(na_scene_change_at && swap == na_scene_change_at)) return;
+    na_scene_change = 0;
+    na_scene_w = na_scene_w == 960 ? 720 : na_scene_w == 720 ? 640 : 960;
+    na_scene_h = na_scene_w == 960 ? 544 : na_scene_w == 720 ? 408 : 368;
+    l_info("[GL] scene %dx%d", na_scene_w, na_scene_h);
+    for (int i = 0; i < 32; i++) {
+        if (!targets[i].fb || !is_scene_texture(targets[i].tex)) continue;
+        size_scene_texture(targets[i].tex);
+        glBindFramebuffer(0x8CA9, targets[i].fb);
+        glFramebufferTexture2D(0x8CA9, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, targets[i].tex, 0);
+    }
+    glBindFramebuffer(0x8CA9, direct_now ? 0 : bound_draw_fb);
+    apply_areas();
 }
 
 static void save_pixels(const char *name, const uint8_t *px, int w, int h) {
@@ -2703,7 +2884,7 @@ void na_gl_screenshot(int n) {
         glDeleteFramebuffers(1, &fb);
     }
     glBindFramebuffer(0x8CA8, bound_read_fb);
-    glBindFramebuffer(0x8CA9, bound_draw_fb);
+    glBindFramebuffer(0x8CA9, direct_now ? 0 : bound_draw_fb);
     free(px);
     for (int i = 0; i < n_dump_tex; i++) {
         char when[16];
@@ -2749,12 +2930,15 @@ static void overlay_box(int x0, int y0, int x1, int y1, float r, float g, float 
 
 static struct { GLint box[4]; GLboolean scissor, mask[4]; } overlay_saved;
 
+static GLuint overlay_fb;
 static void overlay_begin(void) {
     overlay_saved.scissor = glIsEnabled(GL_SCISSOR_TEST);
     glGetIntegerv(GL_SCISSOR_BOX, overlay_saved.box);
     for (int i = 0; i < 4; i++) overlay_saved.mask[i] = 1;
     glGetBooleanv(GL_COLOR_WRITEMASK, overlay_saved.mask);
+    overlay_fb = bound_draw_fb;
     if (bound_draw_fb != 0) glBindFramebuffer(0x8CA9, 0);
+    bound_draw_fb = 0;
     glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
     glEnable(GL_SCISSOR_TEST);
 }
@@ -2766,7 +2950,8 @@ static void overlay_end(void) {
     glScissor(box[0], box[1], box[2], box[3]);
     if (!overlay_saved.scissor) glDisable(GL_SCISSOR_TEST);
     glColorMask(cm[0], cm[1], cm[2], cm[3]);
-    if (bound_draw_fb != 0) glBindFramebuffer(0x8CA9, bound_draw_fb);
+    bound_draw_fb = overlay_fb;
+    if (bound_draw_fb != 0 && !direct_now) glBindFramebuffer(0x8CA9, bound_draw_fb);
 }
 
 void na_gl_draw_cursor(int x, int y) {

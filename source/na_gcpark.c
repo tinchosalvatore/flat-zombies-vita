@@ -16,12 +16,14 @@
  */
 
 #include "na_gcpark.h"
+#include "na_sync.h"
 #include "na_modules.h"
 #include "na_stats.h"
 #include "utils/logger.h"
 #include "utils/utils.h"
 
 #include <errno.h>
+#include <psp2/kernel/processmgr.h>
 #include <psp2/kernel/threadmgr.h>
 #include <string.h>
 
@@ -45,14 +47,15 @@ int sem_post_soloader(int *uid);
 typedef struct {
     int used;
     pthread_t id;
-    na_park *parked;
-    int suspended;
+    na_park *volatile parked;
+    volatile int suspended;
 } slot;
 
 static slot slots[MAX_SLOTS];
 static SceKernelLwMutexWork mtx;
 static SceKernelLwCondWork cond;
 static int ready = 0;
+static volatile int stopping = 0; // the collector waits for some thread to park
 
 int na_gc_enabled(void) {
     static int on = -1;
@@ -76,39 +79,64 @@ static slot *find(pthread_t id) {
     return NULL;
 }
 
-void na_park_enter(na_park *pk) {
-    if (!ready) return;
+/*
+ * Going in and out of a blocking call takes no lock while no collection is on: the
+ * thread writes `parked` and then reads `suspended`/`stopping`; the collector writes
+ * those first and then reads `parked`. With a barrier in between, one of the two
+ * always sees the other.
+ */
+static slot *my_slot(void) {
+    na_self_t *self = na_self();
+    if (self->park) return self->park;
     pthread_t me = pthread_self();
     sceKernelLockLwMutex(&mtx, 1, NULL);
-    slot *s = find(me);
-    if (!s)
-        for (int i = 0; i < MAX_SLOTS && !s; i++)
-            if (!slots[i].used) {
-                s = &slots[i];
-                memset(s, 0, sizeof(*s));
-                s->id = me;
-                s->used = 1;
-            }
-    pk->nested = !s || s->parked;
-    if (!s) l_error("[GC] more than %d threads", MAX_SLOTS);
-    pk->since = 0;
-    if (!pk->nested) {
-#ifndef NA_RELEASE
-        if (sceKernelGetThreadId() == na_main_thread) pk->since = sceKernelGetProcessTimeWide();
-#endif
-        s->parked = pk;
-        sceKernelSignalLwCondAll(&cond);
-    }
+    slot *s = NULL;
+    for (int i = 0; i < MAX_SLOTS && !s; i++)
+        if (!slots[i].used) {
+            s = &slots[i];
+            memset(s, 0, sizeof(*s));
+            s->id = me;
+            s->used = 1;
+        }
     sceKernelUnlockLwMutex(&mtx, 1);
+    if (!s) l_error("[GC] more than %d threads", MAX_SLOTS);
+    self->park = s;
+    return s;
+}
+
+void na_park_enter(na_park *pk) {
+    if (!ready) return;
+    slot *s = my_slot();
+    pk->nested = !s || s->parked;
+    pk->since = 0;
+    if (pk->nested) return;
+#ifndef NA_RELEASE
+    if (sceKernelGetThreadId() == na_main_thread) pk->since = sceKernelGetProcessTimeWide();
+#endif
+    __sync_synchronize(); // the registers in pk before the pointer to it
+    s->parked = pk;
+    __sync_synchronize();
+    if (stopping) {
+        sceKernelLockLwMutex(&mtx, 1, NULL);
+        sceKernelSignalLwCondAll(&cond);
+        sceKernelUnlockLwMutex(&mtx, 1);
+    }
 }
 
 void na_park_exit(na_park *pk) {
     if (!ready || pk->nested) return;
     if (pk->since) na_stats.wait_us += (uint32_t)(sceKernelGetProcessTimeWide() - pk->since);
+    slot *s = na_self()->park;
+    if (!s) return;
+    __sync_synchronize();
+    s->parked = NULL;
+    __sync_synchronize();
+    if (!s->suspended) return;
     int err = errno; // the caller looks at the blocking call's errno
     sceKernelLockLwMutex(&mtx, 1, NULL);
-    slot *s = find(pthread_self());
-    if (s) {
+    if (s->suspended) { // a collection is on, or starting: stay parked
+        s->parked = pk;
+        sceKernelSignalLwCondAll(&cond);
         while (s->suspended) sceKernelWaitLwCond(&cond, NULL);
         s->parked = NULL;
     }
@@ -122,10 +150,12 @@ void na_park_poll(void) {
 }
 
 void na_park_thread_done(void) {
-    if (!ready) return;
+    na_self_t *self = na_self();
+    slot *s = self->park;
+    if (!ready || !s) return;
     sceKernelLockLwMutex(&mtx, 1, NULL);
-    slot *s = find(pthread_self());
-    if (s) s->used = 0;
+    self->park = NULL;
+    s->used = 0;
     sceKernelUnlockLwMutex(&mtx, 1);
 }
 
@@ -152,16 +182,21 @@ int na_gc_signal(pthread_t t, int sig) {
     if (sig == SIG_SUSPEND) {
         uint64_t t0 = sceKernelGetProcessTimeWide();
         int warned = 0;
+        stopping = 1;
+        if (s) s->suspended = 1; // from here on it cannot leave a blocking call
+        __sync_synchronize();
         while (!s || !s->parked) {
             unsigned us = 100000;
             sceKernelWaitLwCond(&cond, &us);
             s = find(t);
+            if (s) s->suspended = 1;
+            __sync_synchronize();
             if (!warned && sceKernelGetProcessTimeWide() - t0 > 1000000) {
                 warned = 1;
                 l_warn("[GC] thread %p has been running for 1 s without a wait", (void *)t);
             }
         }
-        s->suspended = 1;
+        stopping = 0;
         g->stack_ptr = s->parked;
         __sync_synchronize();
         g->last_stop_count = count & ~1u;

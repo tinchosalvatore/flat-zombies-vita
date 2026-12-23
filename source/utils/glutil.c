@@ -49,6 +49,18 @@ static void log_free_memory(const char *when) {
 void gl_init() {
     // No MSAA: Unity renders into its own FBOs and blits to the screen.
     log_free_memory("before vglInit");
+    extern int na_scene_w, na_scene_h, na_scene_change_at, na_direct; // na_gles3.c
+    FILE *f = fopen(DATA_PATH "resolucion.txt", "r");
+    if (f) {
+        int w = 0;
+        if (fscanf(f, "%d %d", &w, &na_scene_change_at) >= 1 && (w == 960 || w == 720 || w == 640)) {
+            na_scene_w = w;
+            na_scene_h = w == 960 ? 544 : w == 720 ? 408 : 368;
+        }
+        fclose(f);
+    }
+    na_direct = !file_exists(DATA_PATH "sin_directo.txt");
+    l_info("[GL] scene %dx%d, %s", na_scene_w, na_scene_h, na_direct ? "straight to the screen" : "with the second texture");
     vglInitExtended(0, 960, 544, 8 * 1024 * 1024, SCE_GXM_MULTISAMPLE_NONE);
     log_free_memory("after vglInit");
     // vitaGL names its shader cache after the title id the system reports, which

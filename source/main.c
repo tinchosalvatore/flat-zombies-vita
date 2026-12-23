@@ -37,6 +37,10 @@
 #include "na_suspend.h"
 #include "na_dump.h"
 #include "na_prof.h"
+#include "na_sync.h"
+#include "na_sample.h"
+#include "na_tune.h"
+#include "na_count.h"
 #include "na_game.h"
 #include "na_gcpark.h"
 #include "na_threads.h"
@@ -143,6 +147,7 @@ int main() {
     if (!file_exists(DATA_PATH "base.apk"))
         fatal_error("Missing game file:\n%sbase.apk\n\nCopy the game's APK there (renamed to base.apk).", DATA_PATH);
 
+    na_sync_init();
     soloader_init_all();
     na_suspend_probe();
     jni_objects_install();
@@ -168,6 +173,7 @@ int main() {
     na_unity_start();
 
     na_main_thread = sceKernelGetThreadId();
+    na_count_this_thread(0);
     int frame = 0;
     while (1) {
         uint64_t frame_t0 = sceKernelGetProcessTimeWide();
@@ -179,8 +185,12 @@ int main() {
         na_gc_stress(frame);
         if (frame == 200) na_dump_classes();
         if (frame == 250) na_prof_hook_stages();
+        if (frame == 255) na_tune_start();
+        if (frame == 260) na_sync_bench();
+        if (frame == 270) na_sample_start();
         uint64_t port_us = sceKernelGetProcessTimeWide() - frame_t0;
         (void)port_us;
+        na_tune_frame();
         int r = na_unity_frame();
 #ifndef NA_RELEASE
         if (frame < 5 || frame % 600 == 0)
@@ -213,6 +223,8 @@ int main() {
                    na_stats.link_n, na_stats.link_us / 1000, na_stats.read_kb, na_stats.read_us / 1000,
                    na_stats.swap_us / 1000, na_stats.finish_us / 1000);
         }
+        na_sample_frame_us = last_frame_us ? (uint32_t)(now_us - last_frame_us) : 0;
+        na_sample_frame = frame;
         last_frame_us = now_us;
 #endif
 #ifndef NA_RELEASE
@@ -237,6 +249,8 @@ int main() {
             l_info("[PERF] fence waited for: %u frames old", na_stats.fence_age);
             na_log_cpu(n);
             na_prof_report(n);
+            na_count_report(n);
+            na_tune_report(n);
             static float last_game = 0;
             float game = na_game_time();
             l_info("[PERF] game clock: %d ms in %u ms", (int)((game - last_game) * 1000), total);
