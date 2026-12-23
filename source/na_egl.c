@@ -270,10 +270,10 @@ EGLBoolean na_eglSwapBuffers(EGLDisplay dpy, EGLSurface surface) {
         l_info("[GL] tracing frame %d (L+R+DOWN)", na_trace_swap);
     }
     // test: with capturas.txt, a screenshot every 150 swaps (each takes a while)
+    na_input_draw_cursor();
     static int shots = -1;
     if (shots < 0) shots = file_exists(DATA_PATH "capturas.txt") ? 1 : 0;
     if (shots && na_egl_swap_count % 150 == 149) na_gl_screenshot(na_egl_swap_count);
-    na_input_draw_cursor();
     uint64_t t0 = sceKernelGetProcessTimeWide();
     NA_PARK_BEGIN(pk); // waits for the display
     vglSwapBuffers(GL_FALSE);

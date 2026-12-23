@@ -227,3 +227,30 @@ void na_log_stack(const char *what) {
         }
     }
 }
+
+/*
+ * CPU time of each thread since the last call, per frame: which one holds the
+ * frame back. The three game cores have 16667 us each at 60 fps.
+ */
+void na_log_cpu(int frames) {
+    static struct { SceUID tid; uint64_t clocks; } last[MAX_THREADS];
+    char line[400], a[24];
+    int len = 0;
+    for (int i = 0; i < MAX_THREADS; i++) {
+        SceKernelThreadInfo info;
+        memset(&info, 0, sizeof(info));
+        info.size = sizeof(info);
+        if (!slots[i].tid || sceKernelGetThreadInfo(slots[i].tid, &info) < 0) continue;
+        uint64_t now = (uint64_t)info.runClocks;
+        unsigned us = last[i].tid == slots[i].tid ? (unsigned)((now - last[i].clocks) / frames) : 0;
+        last[i].tid = slots[i].tid;
+        last[i].clocks = now;
+        if (us < 200 || len > (int)sizeof(line) - 64) continue;
+        len += snprintf(line + len, sizeof(line) - len, " %s(%s) %u us core %d;", slots[i].tag,
+                        fmt_addr((uint32_t)(uintptr_t)slots[i].start, a, sizeof(a)), us, info.currentCpuId);
+    }
+    if (len) l_info("[CPU] per frame:%s", line);
+    static int calls = 0;
+    if (!len && calls == 1) l_info("[CPU] no thread clocks here (Vita3K)");
+    calls++;
+}

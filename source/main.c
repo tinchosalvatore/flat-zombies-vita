@@ -235,6 +235,7 @@ int main() {
                    (unsigned)(port_sum / n), (unsigned)(fence_sum / n), (unsigned)(swap_sum / n),
                    (unsigned)gc_count, (unsigned)gc_sum, (unsigned)gc_max);
             l_info("[PERF] fence waited for: %u frames old", na_stats.fence_age);
+            na_log_cpu(n);
             na_prof_report(n);
             static float last_game = 0;
             float game = na_game_time();

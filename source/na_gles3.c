@@ -2736,30 +2736,64 @@ void na_gles3_init(void) {
  * framebuffer just before the swap (no shader, no Unity state touched
  * except scissor, clear colour and colour mask, which are put back).
  */
-void na_gl_draw_cursor(int x, int y) {
-    GLint box[4] = { 0, 0, 0, 0 };
-    GLboolean sc = glIsEnabled(GL_SCISSOR_TEST);
-    glGetIntegerv(GL_SCISSOR_BOX, box);
-    GLboolean cm[4] = { 1, 1, 1, 1 };
-    glGetBooleanv(GL_COLOR_WRITEMASK, cm);
+static void overlay_box(int x0, int y0, int x1, int y1, float r, float g, float b) {
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > 960) x1 = 960;
+    if (y1 > 544) y1 = 544;
+    if (x1 <= x0 || y1 <= y0) return;
+    glScissor(x0, 544 - y1, x1 - x0, y1 - y0); // GL counts from the bottom
+    glClearColor(r, g, b, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+}
+
+static struct { GLint box[4]; GLboolean scissor, mask[4]; } overlay_saved;
+
+static void overlay_begin(void) {
+    overlay_saved.scissor = glIsEnabled(GL_SCISSOR_TEST);
+    glGetIntegerv(GL_SCISSOR_BOX, overlay_saved.box);
+    for (int i = 0; i < 4; i++) overlay_saved.mask[i] = 1;
+    glGetBooleanv(GL_COLOR_WRITEMASK, overlay_saved.mask);
     if (bound_draw_fb != 0) glBindFramebuffer(0x8CA9, 0);
     glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
     glEnable(GL_SCISSOR_TEST);
-    int gy = 544 - y; // GL counts from the bottom
-    glScissor(x - 8, gy - 8, 16, 16);
-    glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
-    glClear(GL_COLOR_BUFFER_BIT);
-    glScissor(x - 6, gy - 6, 12, 12);
-    glClearColor(0.95f, 0.85f, 0.30f, 1.0f);
-    glClear(GL_COLOR_BUFFER_BIT);
-    glScissor(x - 2, gy - 2, 4, 4);
-    glClearColor(0.75f, 0.10f, 0.10f, 1.0f);
-    glClear(GL_COLOR_BUFFER_BIT);
+}
+
+static void overlay_end(void) {
+    const GLint *box = overlay_saved.box;
+    const GLboolean *cm = overlay_saved.mask;
     glClearColor(clear_color[0], clear_color[1], clear_color[2], clear_color[3]);
     glScissor(box[0], box[1], box[2], box[3]);
-    if (!sc) glDisable(GL_SCISSOR_TEST);
+    if (!overlay_saved.scissor) glDisable(GL_SCISSOR_TEST);
     glColorMask(cm[0], cm[1], cm[2], cm[3]);
     if (bound_draw_fb != 0) glBindFramebuffer(0x8CA9, bound_draw_fb);
+}
+
+void na_gl_draw_cursor(int x, int y) {
+    overlay_begin();
+    overlay_box(x - 8, y - 8, x + 8, y + 8, 0, 0, 0);
+    overlay_box(x - 6, y - 6, x + 6, y + 6, 0.95f, 0.85f, 0.30f);
+    overlay_box(x - 2, y - 2, x + 2, y + 2, 0.75f, 0.10f, 0.10f);
+    overlay_end();
+}
+
+// Around the control selected in a menu
+void na_gl_draw_frame(int x0, int y0, int x1, int y1) {
+    // inside the screen even around a control that touches its edge
+    if (x0 < 5) x0 = 5;
+    if (y0 < 5) y0 = 5;
+    if (x1 > 955) x1 = 955;
+    if (y1 > 539) y1 = 539;
+    overlay_begin();
+    for (int pass = 0; pass < 2; pass++) {
+        int o = pass ? 4 : 5, i = pass ? 0 : 1; // a dark edge first, so that it shows on white too
+        float r = pass ? 1.0f : 0, g = pass ? 0.80f : 0, b = pass ? 0.10f : 0;
+        overlay_box(x0 - o, y0 - o, x1 + o, y0 + i, r, g, b);
+        overlay_box(x0 - o, y1 - i, x1 + o, y1 + o, r, g, b);
+        overlay_box(x0 - o, y0 - o, x0 + i, y1 + o, r, g, b);
+        overlay_box(x1 - i, y0 - o, x1 + o, y1 + o, r, g, b);
+    }
+    overlay_end();
 }
 
 /*

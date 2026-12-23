@@ -18,4 +18,16 @@ void na_game_aim(float x, float y); // points the weapon at a screen pixel, with
 typedef enum { NA_GAME_RELOAD, NA_GAME_SWITCH, NA_GAME_USE } na_game_action;
 void na_game_press(na_game_action a); // presses the on-screen button, if it is there
 
+/*
+ * For na_menu.c: IL2CPP by name, and Unity objects
+ */
+#include <stddef.h>
+void *na_game_class(const char *ns, const char *name);
+size_t na_game_offset(void *cls, const char *field);
+void *na_game_alive(void *object);             // NULL if it was destroyed
+void *na_game_field(void *object, size_t offset); // likewise
+int na_game_shown(void *component);
+void *na_game_call(void *method, void *object, void *a, void *b); // through il2cpp_runtime_invoke
+void na_game_hud(void *buttons[6]);            // the level's on-screen buttons but "use" (a door is near)
+
 #endif

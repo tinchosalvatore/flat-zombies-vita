@@ -20,6 +20,7 @@
 
 #include "na_input.h"
 #include "na_game.h"
+#include "na_menu.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -32,6 +33,7 @@
 #include "na_android.h"
 #include "na_unity.h"
 #include "utils/logger.h"
+#include "utils/utils.h"
 
 #define ACTION_DOWN 0
 #define ACTION_UP 1
@@ -93,6 +95,8 @@ static void send_motion(int action, int action_index, const touch_point *pts, in
 volatile int na_trace_request = 0;
 
 static SceCtrlData last_pad;
+static na_game_state game;
+static uint32_t pad_buttons = 0; // of the frame before
 
 static uint32_t read_buttons(void) {
     SceCtrlData pad;
@@ -117,25 +121,21 @@ static uint32_t read_buttons(void) {
 }
 
 /*
- * A cursor moved with the D-pad or the left stick; Cross taps where
- * it is (a finger held while Cross is held, so sliders and scroll lists
- * work too). It shows while it is used and hides after 6 s, or when the
- * screen is touched.
+ * Menus: the D-pad or the left stick goes from control to control (na_menu.c), with a
+ * frame around the selected one, and Cross presses it (a finger held while Cross is
+ * held). For anything that can't be reached that way there is a cursor, moved
+ * with the right stick; it hides after 6 s. A touch hides both.
  */
 static float cursor_x = SCREEN_W / 2, cursor_y = SCREEN_H / 2;
 static uint64_t cursor_until = 0;
 
 static void menu_cursor(uint32_t b, int touched) {
     float dx = 0, dy = 0;
-    if (b & SCE_CTRL_LEFT) dx -= 7;
-    if (b & SCE_CTRL_RIGHT) dx += 7;
-    if (b & SCE_CTRL_UP) dy -= 7;
-    if (b & SCE_CTRL_DOWN) dy += 7;
-    int sx = (int)last_pad.lx - 128, sy = (int)last_pad.ly - 128;
+    int sx = (int)last_pad.rx - 128, sy = (int)last_pad.ry - 128;
     if (sx > 24 || sx < -24) dx += sx / 10.0f;
     if (sy > 24 || sy < -24) dy += sy / 10.0f;
     uint64_t now = sceKernelGetProcessTimeWide();
-    if (dx || dy || (b & SCE_CTRL_CROSS)) cursor_until = now + 6000000;
+    if (dx || dy || (cursor_until > now && (b & SCE_CTRL_CROSS))) cursor_until = now + 6000000;
     if (touched) cursor_until = 0;
     cursor_x += dx;
     cursor_y += dy;
@@ -145,8 +145,74 @@ static void menu_cursor(uint32_t b, int touched) {
     if (cursor_y > SCREEN_H - 1) cursor_y = SCREEN_H - 1;
 }
 
-// Called before each swap: draws the cursor while it is in use
+static int frame_shown = 0, frame[4]; // read by the thread that draws
+
+/*
+ * Returns 1 and where to put the finger while Cross is held
+ */
+static int menu_controls(uint32_t b, int touched, float *x, float *y) {
+    static int pad_used = 0, holding = 0;
+    static uint32_t held = 0;
+    static uint64_t next = 0;
+    static float hold_x, hold_y;
+    uint64_t now = sceKernelGetProcessTimeWide();
+    menu_cursor(b, touched);
+    int cursor = cursor_until > now;
+    uint32_t d = b & (SCE_CTRL_UP | SCE_CTRL_DOWN | SCE_CTRL_LEFT | SCE_CTRL_RIGHT);
+    int sx = (int)last_pad.lx - 128, sy = (int)last_pad.ly - 128, ax = sx < 0 ? -sx : sx, ay = sy < 0 ? -sy : sy;
+    if (!d && (ax > 64 || ay > 64))
+        d = ax > ay ? (sx < 0 ? SCE_CTRL_LEFT : SCE_CTRL_RIGHT) : (sy < 0 ? SCE_CTRL_UP : SCE_CTRL_DOWN);
+    if (touched || cursor) {
+        if (touched) pad_used = 0;
+        if (!d) na_menu_leave();
+    }
+    if (d && !holding) {
+        pad_used = 1;
+        cursor_until = 0;
+        cursor = 0;
+        if (d != held || now >= next) {
+            next = now + (d != held ? 350000 : 130000);
+            na_menu_move(d & SCE_CTRL_UP ? NA_MENU_UP : d & SCE_CTRL_DOWN ? NA_MENU_DOWN :
+                         d & SCE_CTRL_LEFT ? NA_MENU_LEFT : NA_MENU_RIGHT);
+        }
+    }
+    held = d;
+    int cross = (b & SCE_CTRL_CROSS) != 0;
+    if (cross && !cursor) pad_used = 1;
+    int selected = na_menu_update(pad_used && !cursor && !holding);
+    frame_shown = selected && !cursor && na_menu_frame(&frame[0], &frame[1], &frame[2], &frame[3]);
+    if (!cross) holding = 0;
+    else if (cursor) {
+        holding = 1;
+        hold_x = cursor_x;
+        hold_y = cursor_y;
+    } else if (!holding && !(pad_buttons & SCE_CTRL_CROSS)) holding = na_menu_tap_point(&hold_x, &hold_y);
+    *x = hold_x;
+    *y = hold_y;
+    return holding;
+}
+
+/*
+ * Select in a level shows or hides the on-screen buttons; botones_ocultos.txt keeps it
+ */
+static void hud_toggle(uint32_t pressed) {
+    static int hide = -1;
+    static const char *path = DATA_PATH "botones_ocultos.txt";
+    if (hide < 0) hide = file_exists(path);
+    if (pressed & SCE_CTRL_SELECT) {
+        hide = !hide;
+        if (hide) {
+            FILE *f = fopen(path, "w");
+            if (f) fclose(f);
+        } else remove(path);
+    }
+    na_menu_hide_hud(hide);
+}
+
+// Called before each swap: draws the cursor or the frame while in use
 void na_input_draw_cursor(void) {
+    void na_gl_draw_frame(int x0, int y0, int x1, int y1);
+    if (frame_shown) na_gl_draw_frame(frame[0], frame[1], frame[2], frame[3]);
     void na_gl_draw_cursor(int x, int y);
     if (cursor_until && sceKernelGetProcessTimeWide() < cursor_until)
         na_gl_draw_cursor((int)cursor_x, (int)cursor_y);
@@ -207,9 +273,6 @@ static uint32_t scripted_buttons(void) {
     return 0;
 #endif
 }
-
-static na_game_state game;
-static uint32_t pad_buttons = 0;
 
 static void add_finger(touch_point *now, int *n, int id, float x, float y) {
     if (*n >= MAX_POINTERS) return;
@@ -284,10 +347,13 @@ static void poll_touch(void) {
     uint32_t b = read_buttons() | scripted_buttons();
     na_game_poll(&game);
     if (game.playing) {
+        frame_shown = 0;
+        na_menu_leave();
+        hud_toggle(b & ~pad_buttons);
         play_controls(b, now, &n_now);
     } else {
-        menu_cursor(b, td.reportNum > 0);
-        if (b & SCE_CTRL_CROSS) add_finger(now, &n_now, 200, cursor_x, cursor_y); // real ones are 0..127
+        float x, y;
+        if (menu_controls(b, td.reportNum > 0, &x, &y)) add_finger(now, &n_now, 200, x, y); // real ones are 0..127
     }
     pad_buttons = b;
 
@@ -344,7 +410,7 @@ static void poll_touch(void) {
 
 /*
  * Buttons -> KeyEvents. Only Android's Back (Unity's Escape): Start pauses a
- * level, Circle goes back in the menus, Select does it anywhere. The rest is not sent, since
+ * level, Circle and Select go back in the menus. The rest is not sent, since
  * Unity would also press whatever menu button was touched last.
  */
 static void send_key(int action, int keycode) {
@@ -362,7 +428,7 @@ static void poll_buttons(void) {
     SceCtrlData pad;
     memset(&pad, 0, sizeof(pad));
     if (sceCtrlPeekBufferPositive(0, &pad, 1) < 0) return;
-    uint32_t back = SCE_CTRL_START | SCE_CTRL_SELECT | (game.playing ? 0 : SCE_CTRL_CIRCLE);
+    uint32_t back = SCE_CTRL_START | (game.playing ? 0 : SCE_CTRL_CIRCLE | SCE_CTRL_SELECT);
     static int down = 0;
     int now = ((pad.buttons | pad_buttons) & back) != 0;
     if (now != down && (now || down)) send_key(now ? 0 : 1, 4);

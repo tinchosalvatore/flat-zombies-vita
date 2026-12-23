@@ -2,6 +2,7 @@
 #include "na_modules.h"
 #include "na_stats.h"
 #include "utils/logger.h"
+#include "utils/utils.h"
 
 #include <psp2/kernel/processmgr.h>
 #include <psp2/kernel/threadmgr.h>
@@ -111,6 +112,8 @@ void na_prof_hook_stages(void) {
 #define MAX_GL 512
 static struct { void *real; const char *name; uint64_t us; uint32_t n; } gl[MAX_GL];
 static int n_gl = 0;
+__attribute__((used)) void *na_gl_real[MAX_GL];
+__attribute__((used)) volatile int na_gl_timing = 0; // off: the thunk only jumps on
 volatile na_geom_stats na_geom;
 static struct { uintptr_t back; uint64_t t0; int i; } gl_stack[16];
 static int gl_depth = 0;
@@ -154,21 +157,29 @@ extern uint32_t na_gl_thunks[];
 __asm__(".text\n.arm\n.align 3\n"
         "na_gl_thunks:\n"
         ".set k, 0\n.rept 512\n movw r12, #k\n b 1f\n.set k, k+1\n.endr\n"
-        "1: push {r0-r3, r12, lr}\n mov r0, r12\n mov r1, lr\n bl gl_enter\n"
+        "1: push {r0}\n ldr r0, =na_gl_timing\n ldr r0, [r0]\n cmp r0, #0\n bne 3f\n"
+        " ldr r0, =na_gl_real\n ldr r12, [r0, r12, lsl #2]\n pop {r0}\n bx r12\n"
+        "3: pop {r0}\n push {r0-r3, r12, lr}\n mov r0, r12\n mov r1, lr\n bl gl_enter\n"
         " str r0, [sp, #16]\n pop {r0-r3, r12, lr}\n adr lr, 2f\n bx r12\n"
-        "2: push {r0-r3}\n bl gl_leave\n mov r12, r0\n pop {r0-r3}\n bx r12\n");
+        "2: push {r0-r3}\n bl gl_leave\n mov r12, r0\n pop {r0-r3}\n bx r12\n.ltorg\n");
 
 void *na_prof_gl(const char *name, void *func) {
     if (!func) return NULL;
     for (int i = 0; i < n_gl; i++)
         if (gl[i].real == func) return (uint8_t *)na_gl_thunks + i * 8;
     if (n_gl == MAX_GL) return func;
-    gl[n_gl].real = func;
+    gl[n_gl].real = na_gl_real[n_gl] = func;
     gl[n_gl].name = strdup(name);
     return (uint8_t *)na_gl_thunks + 8 * n_gl++;
 }
 
 static void report_gl(int frames) {
+    // With 4400 calls per frame the timing itself slows the game: one report in four
+    static int reports = 0;
+    int was = na_gl_timing;
+    na_gl_timing = ++reports % 4 == 3;
+    if (!was) return;
+    last_gl = -1;
     uint64_t all = 0;
     uint32_t calls = 0;
     for (int i = 0; i < n_gl; i++) { all += gl[i].us; calls += gl[i].n; }

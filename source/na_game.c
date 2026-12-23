@@ -4,6 +4,7 @@
  * game's own methods and on-screen buttons.
  */
 #include "na_game.h"
+#include "na_menu.h"
 #include "na_modules.h"
 #include "utils/logger.h"
 
@@ -24,10 +25,10 @@ static void *player_class, *current_field, *aim_method, *press_method;
 static float (*get_time_scale)(void *);
 static float (*get_unscaled)(void *);
 static int (*is_active)(void *, void *);
-static size_t off_dead, off_mover, off_reload, off_main, off_addon, off_use, off_left, off_kick;
+static size_t off_dead, off_mover, off_reload, off_main, off_addon, off_use, off_left, off_right, off_kick;
 static int state = 0; // 0: not looked up, 1: ready, -1: something is missing (touch only)
 
-static void *find_class(const char *ns, const char *name) {
+void *na_game_class(const char *ns, const char *name) {
     void *(*domain_get)(void) = (void *)na_module_symbol(NA_LIB_IL2CPP, "il2cpp_domain_get");
     void **(*assemblies)(void *, size_t *) = (void *)na_module_symbol(NA_LIB_IL2CPP, "il2cpp_domain_get_assemblies");
     void *(*image)(void *) = (void *)na_module_symbol(NA_LIB_IL2CPP, "il2cpp_assembly_get_image");
@@ -38,7 +39,7 @@ static void *find_class(const char *ns, const char *name) {
     return c;
 }
 
-static size_t offset_of(void *cls, const char *name) {
+size_t na_game_offset(void *cls, const char *name) {
     void *f = cls ? class_get_field(cls, name) : NULL;
     if (!f) {
         l_warn("[GAME] field %s not found", name);
@@ -66,32 +67,34 @@ static void look_up(void) {
     API(field_offset, "il2cpp_field_get_offset")
     API(static_get, "il2cpp_field_static_get_value")
     API(invoke, "il2cpp_runtime_invoke")
-    player_class = find_class("", "Player");
-    void *mover = find_class("", "PlayerMove");
-    off_dead = offset_of(player_class, "isDead");
-    off_mover = offset_of(player_class, "moverCache");
-    off_reload = offset_of(player_class, "buttonReload");
-    off_main = offset_of(player_class, "buttonMainWeapon");
-    off_addon = offset_of(player_class, "buttonAddonWeapon");
-    off_use = offset_of(player_class, "buttonUse");
-    off_left = offset_of(mover, "buttonMoveLeft");
-    off_kick = offset_of(mover, "buttonStrikeLeg");
+    player_class = na_game_class("", "Player");
+    void *mover = na_game_class("", "PlayerMove");
+    off_dead = na_game_offset(player_class, "isDead");
+    off_mover = na_game_offset(player_class, "moverCache");
+    off_reload = na_game_offset(player_class, "buttonReload");
+    off_main = na_game_offset(player_class, "buttonMainWeapon");
+    off_addon = na_game_offset(player_class, "buttonAddonWeapon");
+    off_use = na_game_offset(player_class, "buttonUse");
+    off_left = na_game_offset(mover, "buttonMoveLeft");
+    off_right = na_game_offset(mover, "buttonMoveRight");
+    off_kick = na_game_offset(mover, "buttonStrikeLeg");
     current_field = player_class ? class_get_field(player_class, "current") : NULL;
     if (!current_field) state = -1;
     aim_method = method_of(player_class, "AimToPoint", 1);
-    press_method = method_of(find_class("UnityEngine.UI", "Button"), "Press", 0);
-    void *m = method_of(find_class("UnityEngine", "Time"), "get_timeScale", 0);
+    press_method = method_of(na_game_class("UnityEngine.UI", "Button"), "Press", 0);
+    void *m = method_of(na_game_class("UnityEngine", "Time"), "get_timeScale", 0);
     if (m) get_time_scale = *(void **)m; // MethodInfo.methodPointer comes first
-    m = method_of(find_class("UnityEngine", "Time"), "get_unscaledTime", 0);
+    m = method_of(na_game_class("UnityEngine", "Time"), "get_unscaledTime", 0);
     if (m) get_unscaled = *(void **)m;
-    m = method_of(find_class("UnityEngine", "Behaviour"), "get_isActiveAndEnabled", 0);
+    m = method_of(na_game_class("UnityEngine", "Behaviour"), "get_isActiveAndEnabled", 0);
     if (m) is_active = *(void **)m;
     l_info("[GAME] controls: %s", state == 1 ? "ready" : "not available, touch only");
+    if (state == 1) na_menu_look_up();
 }
 
 // A Unity object that still exists: destroyed ones keep a null native pointer (m_CachedPtr)
-static void *alive(void *o) { return o && *(void **)((uint8_t *)o + 8) ? o : NULL; }
-static void *field(void *o, size_t off) { return o ? alive(*(void **)((uint8_t *)o + off)) : NULL; }
+void *na_game_alive(void *o) { return o && *(void **)((uint8_t *)o + 8) ? o : NULL; }
+void *na_game_field(void *o, size_t off) { return o ? na_game_alive(*(void **)((uint8_t *)o + off)) : NULL; }
 
 static void *player(void) {
     if (state != 1) return NULL;
@@ -99,10 +102,10 @@ static void *player(void) {
     if (!*(void **)((uint8_t *)player_class + 0x5c)) return NULL;
     void *p = NULL;
     static_get(current_field, &p);
-    return alive(p);
+    return na_game_alive(p);
 }
 
-static int shown(void *button) { return button && is_active(button, NULL); }
+int na_game_shown(void *button) { return button && is_active(button, NULL); }
 
 float na_game_time(void) { return state == 1 && get_unscaled ? get_unscaled(NULL) : 0.0f; }
 
@@ -112,18 +115,19 @@ void na_game_poll(na_game_state *st) {
     if (na_egl_swap_count < 100) return; // IL2CPP starts during the first frames
     if (!state) look_up();
     void *p = player();
-    if (!p || *((uint8_t *)p + off_dead) || get_time_scale(NULL) == 0.0f || !shown(p)) return;
+    if (!p || *((uint8_t *)p + off_dead) || get_time_scale(NULL) == 0.0f || !na_game_shown(p)) return;
     st->playing = 1;
-    void *mover = field(p, off_mover);
-    st->can_move = shown(field(mover, off_left));
-    st->can_kick = shown(field(mover, off_kick));
+    void *mover = na_game_field(p, off_mover);
+    st->can_move = na_game_shown(na_game_field(mover, off_left));
+    st->can_kick = na_game_shown(na_game_field(mover, off_kick));
 }
 
-static void call(void *method, void *obj, void *arg) {
-    void *args[1] = { arg }, *exc = NULL;
-    invoke(method, obj, args, &exc);
+void *na_game_call(void *method, void *obj, void *a, void *b) {
+    void *args[2] = { a, b }, *exc = NULL;
+    void *r = invoke(method, obj, args, &exc);
     static int warned = 0;
     if (exc && warned++ < 5) l_warn("[GAME] the game threw an exception in a call from the controls");
+    return exc ? NULL : r;
 }
 
 void na_game_aim(float x, float y) {
@@ -133,19 +137,29 @@ void na_game_aim(float x, float y) {
     static uint32_t event[96];
     float pos[2] = { x, SCREEN_H - 1 - y };
     memcpy((uint8_t *)event + 0xf0, pos, sizeof(pos));
-    call(aim_method, p, event);
+    na_game_call(aim_method, p, event, NULL);
 }
 
 void na_game_press(na_game_action a) {
     void *p = player();
     if (!p) return;
     void *b = NULL;
-    if (a == NA_GAME_RELOAD) b = field(p, off_reload);
-    else if (a == NA_GAME_USE) b = field(p, off_use);
+    if (a == NA_GAME_RELOAD) b = na_game_field(p, off_reload);
+    else if (a == NA_GAME_USE) b = na_game_field(p, off_use);
     else {
         // the switch button is one of two, whichever shows
-        b = field(p, off_main);
-        if (!shown(b)) b = field(p, off_addon);
+        b = na_game_field(p, off_main);
+        if (!na_game_shown(b)) b = na_game_field(p, off_addon);
     }
-    if (shown(b)) call(press_method, b, NULL);
+    if (na_game_shown(b)) na_game_call(press_method, b, NULL, NULL);
+}
+
+void na_game_hud(void *b[6]) {
+    void *p = player(), *mover = na_game_field(p, off_mover);
+    b[0] = na_game_field(p, off_main);
+    b[1] = na_game_field(p, off_addon);
+    b[2] = na_game_field(p, off_reload);
+    b[3] = na_game_field(mover, off_left);
+    b[4] = na_game_field(mover, off_right);
+    b[5] = na_game_field(mover, off_kick);
 }

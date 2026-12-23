@@ -111,6 +111,7 @@ set(SOURCES
     source/na_gcpark.c
     source/na_dump.c
     source/na_game.c
+    source/na_menu.c
     source/na_prof.c
     source/na_aaudio.c
     source/na_android.c

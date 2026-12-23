@@ -15,16 +15,18 @@ después para eso, solo se probaron en Vita3K. Para abrirlo en la PC: `tools/jug
 
 | Botón | En la partida | En los menús |
 |---|---|---|
-| Stick derecho | Apuntar | |
+| Stick derecho | Apuntar | Cursor libre, para lo que no se alcance con las flechas |
 | R | Disparar | |
-| Cruceta o stick izquierdo | Caminar | Mover el cursor |
+| Cruceta o stick izquierdo | Caminar | Ir de un control a otro (marco amarillo) |
 | L o Círculo | Patada | Círculo: volver |
 | Cuadrado | Recargar | |
 | Triángulo | Cambiar de arma | |
-| Cruz | Usar (puertas) | Tocar |
-| Start o Select | Pausa | Volver |
+| Cruz | Usar (puertas) | Apretar el elegido |
+| Start | Pausa | Volver |
+| Select | Mostrar u ocultar los botones de la pantalla (queda guardado) | Volver |
 
-La pantalla táctil funciona siempre, igual que en el celular.
+La pantalla táctil funciona siempre, igual que en el celular. El botón de usar no se oculta, porque avisa
+que hay una puerta cerca. La música del menú está silenciada.
 
 ## Qué hace falta
 
@@ -83,6 +85,9 @@ Archivos (vacíos, salvo aclaración) que se crean en `ux0:data/flatzombies/`:
   Pide 32 MB fijos para pasar las órdenes; se parchea a 4 MB (`patch.c`) porque Office se quedaba sin memoria.
 - **Esperas a la GPU por cuadro**: se espera solo el cuadro pedido, con el contador de escenas de vitaGL.
   Antes se esperaba todo el trabajo enviado (`sceGxmFinish`), 34 ms por cuadro en la consola.
+- **Menús con las flechas** (`na_menu.c`): se elige entre los controles activos de Unity por su lugar en la
+  pantalla y se los toca como con un dedo. No se usa la navegación propia de Unity: depende de cómo
+  se armó cada menú y no desplaza las listas.
 - **Mismo VPK para Vita3K y consola** (`ku_compat.c`): usa las funciones de kubridge y, si faltan,
   las equivalentes que sí tiene el emulador.
 - **Direcciones fijas para las tres librerías** (`na_modules.c`): el loader comprueba que no se pisen.
