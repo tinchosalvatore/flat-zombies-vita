@@ -1,0 +1,62 @@
+######## 2.0.8 203663458
+package: name='com.mokvold.flatzombies_defense_free' versionCode='599' versionName='2.0.8' platformBuildVersionName='16' platformBuildVersionCode='36' compileSdkVersion='36' compileSdkVersionCodename='16'
+sdkVersion:'24'
+  uses-gl-es: '0x30000'
+native-code: 'arm64-v8a' 'armeabi-v7a'
+unity: 5.0.0a1
+drwxr-xr-x.   360 B  Tue Dec 22 20:59:42 2026 .
+drwxr-xr-x.    60 B  Tue Dec 22 20:59:41 2026 ..
+.rw-r--r--.    84 KB Thu Jan  1 01:01:02 1981 libapminsighta.so
+.rw-r--r--.    98 KB Thu Jan  1 01:01:02 1981 libapminsightb.so
+.rw-r--r--.   489 KB Thu Jan  1 01:01:02 1981 libapplovin-native-crash-reporter.so
+.rw-r--r--.   6.4 KB Thu Jan  1 01:01:02 1981 libbuffer_pgl.so
+.rw-r--r--.   4.6 KB Thu Jan  1 01:01:02 1981 libfile_lock_pgl.so
+.rw-r--r--.    41 MB Thu Jan  1 01:01:02 1981 libil2cpp.so
+.rw-r--r--.   8.1 KB Thu Jan  1 01:01:02 1981 libmain.so
+.rw-r--r--.   194 KB Thu Jan  1 01:01:02 1981 libnms.so
+.rw-r--r--.    46 KB Thu Jan  1 01:01:02 1981 libpglarmor.so
+.rw-r--r--.    12 KB Thu Jan  1 01:01:02 1981 libsentry-android.so
+.rw-r--r--.   430 KB Thu Jan  1 01:01:02 1981 libsentry.so
+.rw-r--r--.   905 KB Thu Jan  1 01:01:02 1981 libsigner.so
+.rw-r--r--.   5.7 KB Thu Jan  1 01:01:02 1981 libtobEmbedPagEncrypt.so
+.rw-r--r--.   334 KB Thu Jan  1 01:01:02 1981 libtt_ugen_layout.so
+.rw-r--r--.    15 MB Thu Jan  1 01:01:02 1981 libunity.so
+.rw-r--r--.   378 KB Thu Jan  1 01:01:02 1981 libxlua.so
+gfx-threading-mode=4
+wait-for-native-debugger=0
+hdr-display-enabled=0
+android-force-sdcard-permission=1
+androidStartInFullscreen=1
+build-guid=0b66b67d16044862a455b136d8b82f15
+-- por carpeta
+      75.5 MB    19 assets/bin/Data
+      51.4 MB     1 lib/arm64-v8a/libil2cpp.so
+      43.1 MB     1 lib/armeabi-v7a/libil2cpp.so
+      41.1 MB     4 assets/aa/Android
+      21.4 MB     1 lib/arm64-v8a/libunity.so
+      16.0 MB     1 lib/armeabi-v7a/libunity.so
+      11.4 MB     1 classes.dex//
+      10.9 MB     1 classes10.dex//
+       9.5 MB     1 classes6.dex//
+       9.5 MB     1 classes4.dex//
+       9.2 MB     1 classes8.dex//
+       9.0 MB     1 classes3.dex//
+       8.9 MB     1 classes9.dex//
+       8.9 MB     1 classes5.dex//
+-- mayores
+55694514 Stored assets/bin/Data/data.unity3d
+51380320 Defl:N lib/arm64-v8a/libil2cpp.so
+43054312 Defl:N lib/armeabi-v7a/libil2cpp.so
+22088957 Stored assets/aa/Android/weaponprefabs_assets_all_9ac2a403748fab39bc3d547bc9a0847c.bundle
+21412080 Defl:N lib/arm64-v8a/libunity.so
+19006579 Stored assets/aa/Android/weaponprefabs_scenes_all_d5adb3589ab3c1dd07d89137eae3b090.bundle
+15964812 Defl:N lib/armeabi-v7a/libunity.so
+11444684 Defl:N classes.dex
+10858416 Defl:N classes10.dex
+9479640 Defl:N classes6.dex
+9453552 Defl:N classes4.dex
+9212384 Defl:N classes8.dex
+8984576 Defl:N classes3.dex
+8920712 Defl:N classes5.dex
+-- obb/split
+      A: android:extractNativeLibs(0x010104ea)=(type 0x12)0xffffffff

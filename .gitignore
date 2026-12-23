@@ -1,0 +1,25 @@
+# Datos del juego: nunca se versionan ni se empaquetan
+apks/
+apk/
+datos/
+*.apk
+*.so
+*.unity3d
+*.bundle
+*.resource
+global-metadata.dat
+shaders/
+# Módulos de Sony / firmware
+*.suprx
+*.skprx
+*.PUP
+# Entorno y compilación
+venv/
+__pycache__/
+build/
+build-*/
+*.vpk
+lib/libc_bridge/out/
+.claude/settings.local.json
+.DS_Store
+.idea/
