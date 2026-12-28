@@ -15,7 +15,8 @@
   <a href="../../releases/latest"><b>Descargar</b></a> ·
   <a href="#instalación">Instalación</a> ·
   <a href="#controles">Controles</a> ·
-  <a href="#si-algo-no-anda">Si algo no anda</a>
+  <a href="#si-algo-no-anda">Si algo no anda</a> ·
+  <a href="#apoyar-el-port">Apoyar</a>
 </p>
 
 | | |

@@ -15,7 +15,8 @@
   <a href="../../releases/latest"><b>Download</b></a> ·
   <a href="#installation">Installation</a> ·
   <a href="#controls">Controls</a> ·
-  <a href="#troubleshooting">Troubleshooting</a>
+  <a href="#troubleshooting">Troubleshooting</a> ·
+  <a href="#support-the-port">Support</a>
 </p>
 
 | | |
