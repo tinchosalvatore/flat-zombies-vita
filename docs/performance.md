@@ -11,7 +11,7 @@ play without errors, did this:
 | 230-330 draws per frame | 22-36 |
 
 The test console had its CPU overclocked for some of the tests, and which ones was not written down, so take these numbers as a
-rough guide. Version 1.0 came later: it was tested on Vita3K and has not been measured on the console yet.
+rough guide. Version 1.0 came later: it runs stably on the console, but its frame rate has not been measured there.
 
 ## What slowed it down
 

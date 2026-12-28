@@ -124,9 +124,9 @@ The game plays the same without the plugin, and whatever you earn is awarded onc
 
 ## Status
 
-The game is stable and plays well, with the odd micro-stutter. On a real PS Vita it runs at about 50-60 fps in normal fights and
-drops to 22-36 when the screen fills up with zombies. Version 1.0 adds trophies and reduces stutter; so far those changes have
-only been tested on the Vita3K emulator. The menu music is muted.
+The game plays well, with the odd micro-stutter. On a real PS Vita it runs at about 50-60 fps in normal fights and
+drops to 22-36 when the screen fills up with zombies. Version 1.0 has been tested on a real console and is stable.
+The menu music is muted.
 
 ## Troubleshooting
 

@@ -124,9 +124,9 @@ Sin el plugin se juega igual, y lo que ganes se entrega cuando lo instales.
 
 ## Estado
 
-El juego es estable y se juega bien, con algún microcorte. En una PS Vita real anda a unos 50-60 fps en
-las peleas normales y baja a 22-36 cuando la pantalla se llena de zombis. La versión 1.0 suma trofeos y menos cortes; por
-ahora esos cambios se probaron en el emulador Vita3K. La música del menú está silenciada.
+El juego se juega bien, con algún microcorte. En una PS Vita real anda a unos 50-60 fps en
+las peleas normales y baja a 22-36 cuando la pantalla se llena de zombis. La versión 1.0 está
+probada en una consola real y anda estable. La música del menú está silenciada.
 
 ## Si algo no anda
 

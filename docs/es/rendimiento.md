@@ -11,7 +11,7 @@ anduvo así:
 | 230-330 dibujos por cuadro | 22-36 |
 
 La consola de prueba tuvo overclock de CPU en parte de las pruebas, y no quedó anotado en cuáles: son números orientativos. La
-versión 1.0, posterior, se probó en Vita3K y todavía no se midió en la consola.
+versión 1.0, posterior, anda estable en la consola, pero ahí no se midieron sus fps.
 
 ## Qué lo frenaba
 
