@@ -20,6 +20,7 @@ build/
 build-*/
 *.vpk
 lib/libc_bridge/out/
-.claude/settings.local.json
 .DS_Store
 .idea/
+# Configuración y skills de Claude Code
+.claude/
