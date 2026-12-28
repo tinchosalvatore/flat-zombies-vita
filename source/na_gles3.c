@@ -1361,8 +1361,21 @@ static void log_textures(void) {
     l_info("[MEM] by format:%s", line);
 }
 
+// Most that vitaGL's per-frame buffer held (glutil.c sets its size). Before each swap
+extern uint8_t *circular_data_pool[], *circular_data_pool_ptr[], *circular_data_pool_limit[];
+extern int vgl_circular_idx;
+static uint32_t pool_peak = 0, pool_over = 0;
+void na_gl_pool_peak(void) {
+    uint32_t used = circular_data_pool_ptr[vgl_circular_idx] - circular_data_pool[vgl_circular_idx];
+    if (used > pool_peak) pool_peak = used;
+    if (circular_data_pool_ptr[vgl_circular_idx] > circular_data_pool_limit[vgl_circular_idx]) pool_over++;
+}
+
+void na_mem_report(void); // reimpl/mem.c
 void na_gl_log_memory(void) {
     log_textures();
+    na_mem_report();
+    l_info("[MEM] frame buffer of vertices: %u KB at most, %u frames over its size", (unsigned)(pool_peak / 1024), (unsigned)pool_over);
     // newlib heap: what is handed out (uordblks) of the heap grown so far (arena)
     struct mallinfo mi = mallinfo();
     l_info("[MEM] heap: %u KB used, %u KB free in arena, %u KB never touched; vram %u KB free, vgl ram %u KB, phycont %u KB",
@@ -2399,10 +2412,15 @@ void na_gl_frame_sent(int swap) { frame_scenes[swap & 15] = query_fence.value; }
 
 // How much the GPU works: looked at every 3 ms by the sampler thread (na_sample.c)
 static volatile uint32_t gpu_polls = 0, gpu_busy = 0;
+static volatile uint32_t auto_polls = 0, auto_busy = 0; // the same, for the size of the scene
 void na_gl_gpu_poll(void) {
     if (!query_fence.address) return;
     gpu_polls++;
-    if ((int32_t)(*query_fence.address - query_fence.value) < 0) gpu_busy++;
+    auto_polls++;
+    if ((int32_t)(*query_fence.address - query_fence.value) < 0) {
+        gpu_busy++;
+        auto_busy++;
+    }
 }
 void na_gl_gpu_report(int frames) {
     static uint32_t scenes = 0;
@@ -2509,12 +2527,12 @@ typedef struct {
 #define HIDE(n) { #n, NULL }
 
 // Draw calls, counted and timed for the [PERF] log line
-static void glDrawArrays_t(GLenum mode, GLint first, GLsizei count) { uint64_t t = sceKernelGetProcessTimeWide(); glDrawArrays_na(mode, first, count); na_stats.draws++; na_stats.gl_us += (uint32_t)(sceKernelGetProcessTimeWide() - t); }
-static void glDrawArraysInstanced_t(GLenum mode, GLint first, GLsizei count, GLsizei n) { uint64_t t = sceKernelGetProcessTimeWide(); glDrawArraysInstanced_na(mode, first, count, n); na_stats.draws++; na_stats.gl_us += (uint32_t)(sceKernelGetProcessTimeWide() - t); }
-static void glDrawElements_t(GLenum mode, GLsizei count, GLenum type, const void *indices) { na_count_this_thread(1); na_sample_render_thread(); uint64_t t = sceKernelGetProcessTimeWide(); glDrawElements_na(mode, count, type, indices); na_stats.draws++; na_stats.gl_us += (uint32_t)(sceKernelGetProcessTimeWide() - t); }
-static void glDrawElementsBaseVertex_t(GLenum mode, GLsizei count, GLenum type, const void *indices, GLint base) { uint64_t t = sceKernelGetProcessTimeWide(); glDrawElementsBaseVertex_na(mode, count, type, indices, base); na_stats.draws++; na_stats.gl_us += (uint32_t)(sceKernelGetProcessTimeWide() - t); }
-static void glDrawElementsInstanced_t(GLenum mode, GLsizei count, GLenum type, const void *indices, GLsizei n) { uint64_t t = sceKernelGetProcessTimeWide(); glDrawElementsInstanced_na(mode, count, type, indices, n); na_stats.draws++; na_stats.gl_us += (uint32_t)(sceKernelGetProcessTimeWide() - t); }
-static void glDrawElementsInstancedBaseVertex_t(GLenum mode, GLsizei count, GLenum type, const void *indices, GLsizei instances, GLint basevertex) { uint64_t t = sceKernelGetProcessTimeWide(); glDrawElementsInstancedBaseVertex_na(mode, count, type, indices, instances, basevertex); na_stats.draws++; na_stats.gl_us += (uint32_t)(sceKernelGetProcessTimeWide() - t); }
+static void glDrawArrays_t(GLenum mode, GLint first, GLsizei count) { uint64_t t = na_measure ? sceKernelGetProcessTimeWide() : 0; glDrawArrays_na(mode, first, count); if (!na_measure) return; na_stats.draws++; na_stats.gl_us += (uint32_t)(sceKernelGetProcessTimeWide() - t); }
+static void glDrawArraysInstanced_t(GLenum mode, GLint first, GLsizei count, GLsizei n) { uint64_t t = na_measure ? sceKernelGetProcessTimeWide() : 0; glDrawArraysInstanced_na(mode, first, count, n); if (!na_measure) return; na_stats.draws++; na_stats.gl_us += (uint32_t)(sceKernelGetProcessTimeWide() - t); }
+static void glDrawElements_t(GLenum mode, GLsizei count, GLenum type, const void *indices) { na_count_this_thread(1); na_sample_render_thread(); uint64_t t = na_measure ? sceKernelGetProcessTimeWide() : 0; glDrawElements_na(mode, count, type, indices); if (!na_measure) return; na_stats.draws++; na_stats.gl_us += (uint32_t)(sceKernelGetProcessTimeWide() - t); }
+static void glDrawElementsBaseVertex_t(GLenum mode, GLsizei count, GLenum type, const void *indices, GLint base) { uint64_t t = na_measure ? sceKernelGetProcessTimeWide() : 0; glDrawElementsBaseVertex_na(mode, count, type, indices, base); if (!na_measure) return; na_stats.draws++; na_stats.gl_us += (uint32_t)(sceKernelGetProcessTimeWide() - t); }
+static void glDrawElementsInstanced_t(GLenum mode, GLsizei count, GLenum type, const void *indices, GLsizei n) { uint64_t t = na_measure ? sceKernelGetProcessTimeWide() : 0; glDrawElementsInstanced_na(mode, count, type, indices, n); if (!na_measure) return; na_stats.draws++; na_stats.gl_us += (uint32_t)(sceKernelGetProcessTimeWide() - t); }
+static void glDrawElementsInstancedBaseVertex_t(GLenum mode, GLsizei count, GLenum type, const void *indices, GLsizei instances, GLint basevertex) { uint64_t t = na_measure ? sceKernelGetProcessTimeWide() : 0; glDrawElementsInstancedBaseVertex_na(mode, count, type, indices, instances, basevertex); if (!na_measure) return; na_stats.draws++; na_stats.gl_us += (uint32_t)(sceKernelGetProcessTimeWide() - t); }
 
 static const gl_entry gl_table[] = {
     E(glGetString), E(glGetStringi), E(glGetIntegerv), E(glGetInteger64v), E(glGetFloatv), E(glGetBooleanv),
@@ -2809,14 +2827,66 @@ static void glClear_na(GLbitfield mask) {
     glClear(mask);
 }
 
+/*
+ * When the GPU can't keep up (Rooms: 95-99% busy, 35-40 fps), the scene is drawn smaller, and
+ * larger again when there is room. Not when the size was chosen with resolucion.txt or the buttons.
+ */
+static const short scene_sizes[4][2] = { { 960, 544 }, { 720, 408 }, { 640, 368 }, { 560, 320 } };
+int na_scene_auto = 1;
+static int size_index(void) {
+    for (int i = 0; i < 4; i++)
+        if (scene_sizes[i][0] == na_scene_w) return i;
+    return 1;
+}
+
+#define AUTO_FRAMES 45
+static int auto_step(int swap) {
+    static uint64_t since = 0;
+    static int frames = 0, calm = 0, wait = 6, went_up_at = -10000, forced = -1;
+    if (forced < 0) forced = file_exists(DATA_PATH "gpu_forzada.txt"); // test: busy up to frame 1500, idle after it
+    if (++frames < AUTO_FRAMES) return 0;
+    uint64_t now = sceKernelGetProcessTimeWide();
+    uint32_t avg = (uint32_t)(now - since) / frames, busy = auto_polls ? auto_busy * 100 / auto_polls : 0;
+    since = now;
+    frames = 0;
+    auto_polls = auto_busy = 0;
+    if (forced) {
+        busy = swap < 1500 ? 99 : 20;
+        avg = 40000;
+    }
+    int at = size_index();
+    if (avg > 200000) return 0; // loading
+    if (busy >= 92 && ((at < 2 && avg > 21000) || (at == 2 && avg > 31000))) {
+        calm = 0;
+        if (swap - went_up_at < 600 && wait < 48) wait *= 2; // it was not the time to go up
+        return 1;
+    }
+    calm = busy < 62 ? calm + 1 : 0;
+    if (at > 1 && calm >= wait) {
+        calm = 0;
+        went_up_at = swap;
+        return -1;
+    }
+    return 0;
+}
+
 // After the swap
 void na_scene_frame_end(int swap) {
     direct_used = 0;
-    if (!na_scene_change && !(na_scene_change_at && swap == na_scene_change_at)) return;
+    int asked = na_scene_change || (na_scene_change_at && swap == na_scene_change_at);
+    int at = size_index();
+    if (asked) {
+        na_scene_auto = 0;
+        at = at < 2 ? at + 1 : 0;
+    } else {
+        int step = na_scene_auto ? auto_step(swap) : 0;
+        if (!step) return;
+        at += step;
+    }
     na_scene_change = 0;
-    na_scene_w = na_scene_w == 960 ? 720 : na_scene_w == 720 ? 640 : 960;
-    na_scene_h = na_scene_w == 960 ? 544 : na_scene_w == 720 ? 408 : 368;
-    l_info("[GL] scene %dx%d", na_scene_w, na_scene_h);
+    na_scene_w = scene_sizes[at][0];
+    na_scene_h = scene_sizes[at][1];
+    l_info("[GL] scene %dx%d%s", na_scene_w, na_scene_h, asked ? "" : " (by itself)");
     for (int i = 0; i < 32; i++) {
         if (!targets[i].fb || !is_scene_texture(targets[i].tex)) continue;
         size_scene_texture(targets[i].tex);

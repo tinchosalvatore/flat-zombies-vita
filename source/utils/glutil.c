@@ -18,6 +18,7 @@
 #include <string.h>
 
 void na_gles3_init(void);
+void na_mem_reserve_init(void); // reimpl/mem.c
 extern char vgl_shader_cache_path[256]; // vitaGL, custom_shaders.c
 int gl_no_shaders = 0;                  // see gl_preload()
 
@@ -49,18 +50,25 @@ static void log_free_memory(const char *when) {
 void gl_init() {
     // No MSAA: Unity renders into its own FBOs and blits to the screen.
     log_free_memory("before vglInit");
-    extern int na_scene_w, na_scene_h, na_scene_change_at, na_direct; // na_gles3.c
+    extern int na_scene_w, na_scene_h, na_scene_change_at, na_scene_auto, na_direct; // na_gles3.c
     FILE *f = fopen(DATA_PATH "resolucion.txt", "r");
     if (f) {
         int w = 0;
         if (fscanf(f, "%d %d", &w, &na_scene_change_at) >= 1 && (w == 960 || w == 720 || w == 640)) {
             na_scene_w = w;
+            na_scene_auto = 0;
             na_scene_h = w == 960 ? 544 : w == 720 ? 408 : 368;
         }
         fclose(f);
     }
+    if (file_exists(DATA_PATH "sin_auto_resolucion.txt")) na_scene_auto = 0;
     na_direct = !file_exists(DATA_PATH "sin_directo.txt");
     l_info("[GL] scene %dx%d, %s", na_scene_w, na_scene_h, na_direct ? "straight to the screen" : "with the second texture");
+    l_info("[GL] size of the scene %s", na_scene_auto ? "by itself" : "fixed");
+    na_mem_reserve_init();
+    // vitaGL's buffer for each frame's vertices is 32 MB unless told otherwise. The log says
+    // how much the game uses; what doesn't fit is asked for apart, so a small one is safe.
+    if (!file_exists(DATA_PATH "sin_reserva.txt")) vglSetCircularPoolSize(6 * 1024 * 1024);
     vglInitExtended(0, 960, 544, 8 * 1024 * 1024, SCE_GXM_MULTISAMPLE_NONE);
     log_free_memory("after vglInit");
     // vitaGL names its shader cache after the title id the system reports, which

@@ -39,7 +39,7 @@ static void *invoke_na(void *method, void *obj, void **params, void **exc) {
 }
 
 void *na_prof_intercept(const char *symbol) {
-    if (strcmp(symbol, "il2cpp_runtime_invoke") != 0) return NULL;
+    if (!na_measure || strcmp(symbol, "il2cpp_runtime_invoke") != 0) return NULL;
     real_invoke = (void *)na_module_symbol(NA_LIB_IL2CPP, symbol);
     return real_invoke ? (void *)invoke_na : NULL;
 }
@@ -178,7 +178,7 @@ __asm__(".text\n.arm\n.align 3\n"
         "2: push {r0-r3}\n bl gl_leave\n mov r12, r0\n pop {r0-r3}\n bx r12\n.ltorg\n");
 
 void *na_prof_gl(const char *name, void *func) {
-    if (!func) return NULL;
+    if (!func || !na_measure) return func;
     for (int i = 0; i < n_gl; i++)
         if (gl[i].real == func) return (uint8_t *)na_gl_thunks + i * 8;
     if (n_gl == MAX_GL) return func;

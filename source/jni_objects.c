@@ -25,6 +25,7 @@
 #include <psp2/kernel/threadmgr.h>
 
 #include "utils/logger.h"
+#include "utils/utils.h"
 
 #define DJ_MAX_FIELDS 24
 #define DJ_OBJSET_SIZE 8192 // must be a power of two
@@ -234,7 +235,9 @@ static jvalue field_get(jobject obj, jfieldID fid) {
     return zero;
 }
 
+static void local_keep(void *p);
 static void field_set(jobject obj, jfieldID fid, jvalue val) {
+    local_keep(val.l);
     jvalue *v = field_slot(obj, (DJField *)fid, 1);
     if (v) *v = val;
 }
@@ -342,6 +345,137 @@ static int args_from_a(const char *sig, const jvalue *in, jvalue *out) {
 }
 
 /*
+ * Local references to strings and arrays. FalsoJNI never frees them: each value saved or read
+ * from the preferences (coins, kills, options) left some twenty blocks behind, about 1 MB per match.
+ * Those the game's code makes are noted here with their thread and frame, and go as in Java: when the local
+ * reference ends (DeleteLocalRef, PopLocalFrame) and the global ones too (Unity makes one of nearly all). One
+ * that may be kept somewhere else (a field, a method that is not known to forget it) is taken off the list and
+ * stays, as before.
+ */
+#include <falso_jni/FalsoJNI_ImplBridge.h>
+
+enum { LOCAL_STRING = 1, LOCAL_ARRAY = 2, MAX_LOCALS = 1024, MAX_FRAMES = 64 };
+static struct { void *p; int thread; short depth, kind; int local, globals; } locals[MAX_LOCALS]; // references of each kind
+static struct { int thread; int depth; } frames[MAX_FRAMES];
+static int n_locals = 0, n_frames = 0, locals_on = -1, locals_max = 0;
+static unsigned locals_freed = 0, locals_kept = 0, locals_full = 0;
+
+static int *frame_of(int thread) { // with the lock
+    for (int i = 0; i < n_frames; i++)
+        if (frames[i].thread == thread) return &frames[i].depth;
+    if (n_frames == MAX_FRAMES) return NULL;
+    frames[n_frames].thread = thread;
+    frames[n_frames].depth = 0;
+    return &frames[n_frames++].depth;
+}
+
+// The loader makes strings through the same table: those are not the game's
+static int from_game(void *caller) {
+    return ((uintptr_t)caller ^ (uintptr_t)&from_game) >> 24 != 0;
+}
+
+static void local_add(void *p, int kind) {
+    if (!p || !locals_on) return;
+    int thread = sceKernelGetThreadId();
+    sceKernelLockLwMutex(&jo_lock, 1, NULL);
+    int *depth = frame_of(thread);
+    if (depth && n_locals < MAX_LOCALS) {
+        locals[n_locals].p = p;
+        locals[n_locals].thread = thread;
+        locals[n_locals].depth = (short)*depth;
+        locals[n_locals].local = 1;
+        locals[n_locals].globals = 0;
+        locals[n_locals++].kind = (short)kind;
+        if (n_locals > locals_max) locals_max = n_locals;
+    } else locals_full++;
+    sceKernelUnlockLwMutex(&jo_lock, 1);
+}
+
+// It may be in use elsewhere: never freed
+static void local_keep(void *p) {
+    if (!p || !n_locals) return;
+    sceKernelLockLwMutex(&jo_lock, 1, NULL);
+    for (int i = n_locals - 1; i >= 0; i--)
+        if (locals[i].p == p) {
+            locals[i] = locals[--n_locals];
+            locals_kept++;
+            break;
+        }
+    sceKernelUnlockLwMutex(&jo_lock, 1);
+}
+
+static void local_free(int i) { // with the lock
+    if (locals[i].local > 0 || locals[i].globals > 0) return;
+    void *p = locals[i].p;
+    int kind = locals[i].kind;
+    locals[i] = locals[--n_locals];
+    locals_freed++;
+    if (kind == LOCAL_STRING) {
+        JavaString *s = p;
+        jda_free(s->utf16);
+        jda_free(s->utf8);
+        free(s);
+    } else jda_free(p);
+}
+
+static jint DJ_PushLocalFrame(JNIEnv *env, jint capacity) {
+    sceKernelLockLwMutex(&jo_lock, 1, NULL);
+    int *depth = frame_of(sceKernelGetThreadId());
+    if (depth) (*depth)++;
+    sceKernelUnlockLwMutex(&jo_lock, 1);
+    return 0;
+}
+
+static jobject DJ_PopLocalFrame(JNIEnv *env, jobject result) {
+    local_keep(result);
+    int thread = sceKernelGetThreadId();
+    sceKernelLockLwMutex(&jo_lock, 1, NULL);
+    int *depth = frame_of(thread);
+    if (depth && *depth > 0) {
+        for (int i = n_locals - 1; i >= 0; i--)
+            if (locals[i].local && locals[i].thread == thread && locals[i].depth >= *depth) {
+                locals[i].local = 0;
+                local_free(i);
+            }
+        (*depth)--;
+    }
+    sceKernelUnlockLwMutex(&jo_lock, 1);
+    return NULL; // as FalsoJNI's
+}
+
+static void DJ_DeleteLocalRef(JNIEnv *env, jobject obj) {
+    if (!obj || !n_locals) return;
+    sceKernelLockLwMutex(&jo_lock, 1, NULL);
+    for (int i = n_locals - 1; i >= 0; i--)
+        if (locals[i].p == (void *)obj) {
+            locals[i].local = 0;
+            local_free(i);
+            break;
+        }
+    sceKernelUnlockLwMutex(&jo_lock, 1);
+}
+
+// One more global reference (+1) or one less (-1)
+static void local_global(void *p, int by) {
+    if (!p || !n_locals) return;
+    sceKernelLockLwMutex(&jo_lock, 1, NULL);
+    for (int i = n_locals - 1; i >= 0; i--)
+        if (locals[i].p == p) {
+            if (by > 0 || locals[i].globals > 0) {
+                locals[i].globals += by;
+                local_free(i);
+            }
+            break;
+        }
+    sceKernelUnlockLwMutex(&jo_lock, 1);
+}
+
+void jo_report(void) {
+    l_info("[JO] local strings and arrays: %u freed, %u kept, %d now, %d at most, %u without a place; %d objects",
+           locals_freed, locals_kept, n_locals, locals_max, locals_full, objset_count);
+}
+
+/*
  * Method dispatch: this is the "Java" the game calls into (see jo_java_call).
  */
 
@@ -353,7 +487,26 @@ static jvalue dispatch(DJMethod *m, jobject self, const jvalue *a, int argc) {
         l_error("[JO] Call on NULL method");
         return r;
     }
-    return jo_java_call(m->cls ? m->cls->name : "", m->name, m->sig, self, a, argc);
+    const char *cls = m->cls ? m->cls->name : "";
+    int string = strcmp(cls, "java/lang/String") == 0, forgets = string || strstr(cls, "SharedPreferences") || strcmp(cls, "android/net/Uri") == 0;
+    r = jo_java_call(cls, m->name, m->sig, self, a, argc);
+    if (!locals_on) return r;
+    const char *ret = strchr(m->sig, ')');
+    int object = ret && (ret[1] == 'L' || ret[1] == '['), fresh = object && r.l && r.l != self;
+    // What it was given: kept, unless these classes only looked at it and it is not the answer
+    const char *q = strchr(m->sig, '(');
+    if (q) q++;
+    for (int i = 0; i < argc && q && *q && *q != ')'; i++) {
+        char t;
+        q = sig_next(q, &t);
+        if (t != 'L' && t != '[') continue;
+        if (object && a[i].l == r.l) fresh = 0;
+        if (!forgets || (object && a[i].l == r.l)) local_keep(a[i].l);
+    }
+    if (!forgets || (object && r.l == self)) local_keep(self);
+    if (forgets && fresh && strcmp(ret + 1, "Ljava/lang/String;") == 0) local_add(r.l, LOCAL_STRING);
+    else if (string && fresh && strcmp(ret + 1, "[B") == 0) local_add(r.l, LOCAL_ARRAY);
+    return r;
 }
 
 static jvalue dispatch_static(DJMethod *m, const jvalue *a, int argc) {
@@ -411,6 +564,7 @@ static jobject construct(jclass clazz, DJMethod *m, const jvalue *a, int argc) {
         }
         return (*env)->NewStringUTF(env, "");
     }
+    for (int i = 0; i < argc; i++) local_keep(a[i].l); // a number is on no list
     jobject o = new_object_of((DJClass *)clazz);
     if (m && strcmp(m->sig, "()V") != 0)
         jo_java_call(((DJClass *)clazz)->name, "<init>", m->sig, o, a, argc);
@@ -421,7 +575,9 @@ static jobject DJ_NewObjectV(JNIEnv *env, jclass clazz, jmethodID mid, va_list a
     DJMethod *m = (DJMethod *)mid;
     jvalue a[DJ_MAX_ARGS];
     int n = m ? args_from_va(m->sig, ap, a) : 0;
-    return construct(clazz, m, a, n);
+    jobject o = construct(clazz, m, a, n);
+    if (strcmp(((DJClass *)clazz)->name, "java/lang/String") == 0) local_add(o, LOCAL_STRING);
+    return o;
 }
 
 static jobject DJ_NewObject(JNIEnv *env, jclass clazz, jmethodID mid, ...) {
@@ -436,7 +592,9 @@ static jobject DJ_NewObjectA(JNIEnv *env, jclass clazz, jmethodID mid, const jva
     DJMethod *m = (DJMethod *)mid;
     jvalue a[DJ_MAX_ARGS];
     int n = m ? args_from_a(m->sig, args, a) : 0;
-    return construct(clazz, m, a, n);
+    jobject o = construct(clazz, m, a, n);
+    if (strcmp(((DJClass *)clazz)->name, "java/lang/String") == 0) local_add(o, LOCAL_STRING);
+    return o;
 }
 
 static jmethodID DJ_GetMethodID(JNIEnv *env, jclass clazz, const char *name, const char *sig) {
@@ -467,11 +625,6 @@ static jfieldID DJ_GetFieldID(JNIEnv *env, jclass clazz, const char *name, const
     DJField *f = intern_field(name, sig);
     sceKernelUnlockLwMutex(&jo_lock, 1);
     return (jfieldID)f;
-}
-
-static void DJ_DeleteLocalRef(JNIEnv *env, jobject obj) {
-    // Message objects are short-lived and only referenced by the game.
-    // Everything else (strings/arrays) is left to FalsoJNI semantics: ignored.
 }
 
 #define DJ_GET_FIELD(Name, Type, member) \
@@ -713,8 +866,6 @@ static jlong DJ_GetDirectBufferCapacity(JNIEnv *env, jobject buf) {
  * the pointer first; they also fix GetStringUTFLength (UTF-8 length, not
  * UTF-16) and GetStringUTFRegion (copied from the wrong address).
  */
-#include <falso_jni/FalsoJNI_ImplBridge.h>
-
 #define JDA_MAGIC_ 0x4A444121
 
 static struct JNINativeInterface orig;
@@ -809,7 +960,50 @@ static void DJ_GetByteArrayRegion(JNIEnv *env, jbyteArray a, jsize start, jsize 
 // FalsoJNI's DeleteGlobalRef free()s the object. Unity drops global refs to
 // classes and objects that stay in use (our class list, interned strings),
 // so references are never freed here; the leak is small.
-static void DJ_DeleteGlobalRef(JNIEnv *env, jobject obj) {}
+// Only the strings and arrays that are counted (above) go.
+static void DJ_DeleteGlobalRef(JNIEnv *env, jobject obj) {
+    local_global(obj, -1);
+}
+
+static void DJ_DeleteWeakGlobalRef(JNIEnv *env, jobject obj) {}
+
+static jobject DJ_NewGlobalRef(JNIEnv *env, jobject obj) {
+    local_global(obj, 1);
+    return obj;
+}
+
+static jobject DJ_NewRef(JNIEnv *env, jobject obj) {
+    local_keep(obj);
+    return obj;
+}
+
+static jstring DJ_NewStringUTF(JNIEnv *env, const char *bytes) {
+    jstring s = orig.NewStringUTF(env, bytes);
+    if (from_game(__builtin_return_address(0))) local_add(s, LOCAL_STRING);
+    return s;
+}
+
+static jstring DJ_NewString(JNIEnv *env, const jchar *chars, jsize n) {
+    jstring s = orig.NewString(env, chars, n);
+    if (from_game(__builtin_return_address(0))) local_add(s, LOCAL_STRING);
+    return s;
+}
+
+static jbyteArray DJ_NewByteArray(JNIEnv *env, jsize n) {
+    jbyteArray a = orig.NewByteArray(env, n);
+    if (from_game(__builtin_return_address(0))) local_add(a, LOCAL_ARRAY);
+    return a;
+}
+
+static jobjectArray DJ_NewObjectArray(JNIEnv *env, jsize n, jclass cls, jobject first) {
+    local_keep(first);
+    return orig.NewObjectArray(env, n, cls, first);
+}
+
+static void DJ_SetObjectArrayElement(JNIEnv *env, jobjectArray a, jsize i, jobject v) {
+    local_keep(v);
+    orig.SetObjectArrayElement(env, a, i, v);
+}
 
 void jni_objects_install(void) {
     sceKernelCreateLwMutex(&jo_lock, "jni_objects", SCE_KERNEL_MUTEX_ATTR_RECURSIVE, 0, NULL);
@@ -827,8 +1021,22 @@ void jni_objects_install(void) {
     t->GetObjectArrayElement = DJ_GetObjectArrayElement;
     t->GetByteArrayElements = DJ_GetByteArrayElements;
     t->GetByteArrayRegion = DJ_GetByteArrayRegion;
+    locals_on = !file_exists(DATA_PATH "sin_locales.txt");
+    if (locals_on) {
+        t->NewStringUTF = DJ_NewStringUTF;
+        t->NewString = DJ_NewString;
+        t->NewByteArray = DJ_NewByteArray;
+        t->NewObjectArray = DJ_NewObjectArray;
+        t->SetObjectArrayElement = DJ_SetObjectArrayElement;
+        t->NewGlobalRef = DJ_NewGlobalRef;
+        t->NewLocalRef = DJ_NewRef;
+        t->NewWeakGlobalRef = DJ_NewRef;
+        t->PushLocalFrame = DJ_PushLocalFrame;
+        t->PopLocalFrame = DJ_PopLocalFrame;
+    }
+    l_info("[JO] local strings and arrays freed: %s", locals_on ? "yes" : "no, by sin_locales.txt");
     t->DeleteGlobalRef = DJ_DeleteGlobalRef;
-    t->DeleteWeakGlobalRef = DJ_DeleteGlobalRef;
+    t->DeleteWeakGlobalRef = DJ_DeleteWeakGlobalRef;
 
     t->FindClass = DJ_FindClass;
     t->GetObjectClass = DJ_GetObjectClass;

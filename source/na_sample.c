@@ -23,8 +23,19 @@ void na_sample_render_thread(void) {
     if (!na_sample_render_tid) na_sample_render_tid = sceKernelGetThreadId();
 }
 
-#ifndef NA_RELEASE
+void na_gl_gpu_poll(void); // na_gles3.c
 #define PERIOD_US 3000
+
+// How busy the GPU is: the automatic size of the scene (na_gles3.c) goes by it
+static int poller(SceSize n, void *arg) {
+    while (1) {
+        sceKernelDelayThread(PERIOD_US);
+        na_gl_gpu_poll();
+    }
+    return 0;
+}
+
+#ifndef NA_RELEASE
 #define SLOW_US 35000
 #define WORDS 1000              // of stack looked at
 #define MAX_FILE (12 * 1024 * 1024)
@@ -35,7 +46,6 @@ typedef struct {
     uint32_t frame, frame_us, stage, wait_depth; // offset in libunity; words below the anchor
 } header;
 
-void na_gl_gpu_poll(void); // na_gles3.c
 static uint8_t buf[64 * 1024];
 static uint32_t used = 0, written = 0;
 
@@ -102,9 +112,12 @@ static int sampler(SceSize n, void *arg) {
 
 void na_sample_start(void) {
     // above the game's threads: it must run while they keep the three cores busy
-    SceUID t = sceKernelCreateThread("sampler", sampler, 0x10000100 - 20, 0x4000, 0, 0, NULL);
+    SceUID t = sceKernelCreateThread("sampler", na_measure ? sampler : poller, 0x10000100 - 20, 0x4000, 0, 0, NULL);
     if (t < 0 || sceKernelStartThread(t, 0, NULL) < 0) l_warn("[SAMPLE] no thread: 0x%x", t);
 }
 #else
-void na_sample_start(void) {}
+void na_sample_start(void) {
+    SceUID t = sceKernelCreateThread("sampler", poller, 0x10000100 - 20, 0x4000, 0, 0, NULL);
+    if (t >= 0) sceKernelStartThread(t, 0, NULL);
+}
 #endif

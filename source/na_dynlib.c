@@ -1320,6 +1320,14 @@ const int na_dynlib_count = sizeof(na_dynlib) / sizeof(na_dynlib[0]);
 
 void na_dynlib_init(void) {
     if (!na_gc_enabled()) setenv_na("GC_DONT_GC", "1", 1);
+    // C#'s heap starts empty and grows little by little: 400 collections (2.5 s on the console) before the
+    // menu. It ends up between 15 and 27 MB anyway: it starts with 16.
+    // (GC_FREE_SPACE_DIVISOR=2 as well took it to 24 MB in a few matches, for nothing)
+    if (file_exists(DATA_PATH "sin_monton.txt")) l_info("[GC] heap as it comes, by sin_monton.txt");
+    else {
+        setenv_na("GC_INITIAL_HEAP_SIZE", "16777216", 1);
+        l_info("[GC] heap starts with 16 MB");
+    }
     setenv_na("HOME", DATA_PATH "files", 1);
     setenv_na("TMPDIR", DATA_PATH "cache", 1);
     setenv_na("EXTERNAL_STORAGE", DATA_PATH "external", 1);

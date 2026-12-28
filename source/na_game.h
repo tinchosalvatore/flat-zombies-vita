@@ -13,7 +13,9 @@ typedef struct {
 
 float na_game_time(void); // Unity's clock, seconds, without its time scale
 void na_game_poll(na_game_state *st);
-void na_game_aim(float x, float y); // points the weapon at a screen pixel, without shooting
+void na_game_aim(float x, float y);
+void na_game_aim_hold(int on, float x, float y); // while on, any finger aims at that point (it may be off the screen)
+void na_game_hooks(void); // points the weapon at a screen pixel, without shooting
 
 typedef enum { NA_GAME_RELOAD, NA_GAME_SWITCH, NA_GAME_USE } na_game_action;
 void na_game_press(na_game_action a); // presses the on-screen button, if it is there

@@ -21,6 +21,9 @@ void na_park_exit(na_park *pk);
 void na_park_poll(void);        // "stop here if a collection wants it"
 void na_park_thread_done(void); // the calling thread ends
 void na_gc_stress(int frame);     // test: with gc_estres.txt, a full collection every 5 frames
+void na_gc_calm(void);              // no zombie is near: a good moment to collect
+void na_gc_level(void);             // the first frame of a level: collects whatever loading left
+void na_gc_frame(void);             // between two frames: collects if it was asked and there is enough to win
 int na_gc_signal(pthread_t t, int sig); // pthread_kill for the GC's two signals
 
 #define NA_PARK_BEGIN(pk) \

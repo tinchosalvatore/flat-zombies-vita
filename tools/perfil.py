@@ -7,7 +7,7 @@ quedaron debajo del puntero de pila. Una llamada vale solo si la distancia
 hasta la anterior es justo lo que su función reserva en la pila (se lee de su prólogo).
 La punta puede ser la última llamada que se hizo y no la actual: es una aproximación.
 """
-import bisect, collections, functools, pathlib, struct, sys
+import bisect, collections, contextlib, functools, os, pathlib, struct, sys
 
 LIB = pathlib.Path(__file__).parent.parent / "datos/flatzombies/lib"
 ESTADO = {1: "corriendo", 2: "listo, sin núcleo", 4: "listo, sin núcleo", 8: "esperando"}
@@ -41,9 +41,10 @@ class Lib:
             r[a] = got.get((a + 8 + rot(x) + rot(y) + (z & 0xFFF)) & 0xFFFFFFFF)
         return r
 
-    def off(self, va):  # solo código
-        t = self.sec[".text"]
-        return va - t[3] + t[4] if t[3] <= va < t[3] + t[5] else None
+    def off(self, va):  # solo código; el de C# está en una sección aparte
+        for n in (".text", "il2cpp"):
+            t = self.sec.get(n)
+            if t and t[3] <= va < t[3] + t[5]: return va - t[3] + t[4]
 
     @functools.lru_cache(None)
     def funcion(self, ret):
@@ -107,6 +108,20 @@ class Lib:
             return va + 4 + ((((w & 0xFFFFFF) ^ 0x800000) - 0x800000) << 2) + (w >> 28 == 15 and w >> 24 & 1) * 2
 
 
+def nombres():
+    """dirección -> método de C#, si está la APK"""
+    import simbolos
+    apk = LIB.parent / "base.apk"
+    if not apk.exists(): return lambda f: ""
+    with open(os.devnull, "w") as nada, contextlib.redirect_stderr(nada): t = simbolos.cargar(apk)
+    d = [x[0] for x in t]
+    def de(f):
+        if not f.startswith("I+") or int(f[2:], 16) < d[0]: return ""
+        i = bisect.bisect_right(d, int(f[2:], 16)) - 1
+        return " " + t[i][1] + (f"+{int(f[2:], 16) - d[i]:x}" if int(f[2:], 16) != d[i] else "")
+    return de
+
+
 def imm_t(h, h2):
     i = (h >> 10 & 1) << 11 | (h2 >> 12 & 7) << 8 | h2 & 255
     if i >> 10 == 0: return [i & 255, (i & 255) * 0x10001, (i & 255) * 0x1000100, (i & 255) * 0x1010101][i >> 8 & 3]
@@ -126,7 +141,7 @@ def leer(f):
 
 
 def main():
-    libs = [Lib("libunity.so"), Lib("libil2cpp.so")]
+    libs, nom = [Lib("libunity.so"), Lib("libil2cpp.so")], nombres()
     prof = int(sys.argv[2]) if len(sys.argv) > 2 else 12
     M = leer(sys.argv[1])
     print(f"{len(M)} muestras, cuadros {M[0][3]} a {M[-1][3]}")
@@ -139,12 +154,18 @@ def main():
             if m[6] and d > m[6]: break
             L = libs[v >> 31]
             f = L.funcion(v & 0x7FFFFFFF)
-            if not f or d - f[1] not in mejor: continue
-            p, _, _, w = mejor[d - f[1]]
+            if not f: continue
+            base = d - f[1]
+            # entre Unity y C# está invoke_na (source/na_prof.c), del loader: 16 palabras que no se ven
+            if f[0] == 0x9e7908 and base not in mejor and (mejor.get(base - 16, (0, 0, None))[2] or (0,))[0] == 0x3d9880: base -= 16
+            # una función que recibe una estructura entre registros y pila reserva hasta 4 palabras antes de guardar lr
+            if base not in mejor and v >> 31: base = next((x for x in range(base - 1, base - 5, -1) if (mejor.get(x, (0,))[-1] or 0) >> 31), base)
+            if base not in mejor: continue
+            p, _, _, w = mejor[base]
             t = w is not None and libs[w >> 31].destino(w & 0x7FFFFFFF)
             # la llamada anterior apunta a esta función, es por puntero, o va a otra (puede saltar a esta)
             p += 1 if not t else 3 if w >> 31 == v >> 31 and abs(t - f[0]) < 24 else 0.2
-            if d not in mejor or p > mejor[d][0]: mejor[d] = (p, d - f[1], f, v)
+            if d not in mejor or p > mejor[d][0]: mejor[d] = (p, base, f, v)
         r, d = [], max(mejor, key=lambda d: mejor[d][0])
         ult = mejor[d][3]
         while mejor[d][1] is not None:
@@ -175,11 +196,14 @@ def main():
             def ver(p):
                 for k, v in sorted(((k, v) for k, v in arbol.items() if len(k) == len(p) + 1 and k[:len(p)] == p), key=lambda x: -x[1]):
                     if v / n < 0.03: break
-                    print(f"  {100 * v / n:5.1f}% {'  ' * len(p)}{k[-1]}")
+                    print(f"  {100 * v / n:5.1f}% {'  ' * len(p)}{k[-1]}{nom(k[-1])}")
                     ver(k)
             ver(())
             print("    puntas:")
-            for k, v in puntas.most_common(12): print(f"    {100 * v / n:5.1f}% {k}")
+            for k, v in puntas.most_common(12): print(f"    {100 * v / n:5.1f}% {' < '.join(x + nom(x) for x in k.split(' < '))}")
+            if any(nom(k) for k in dentro):
+                print("    métodos de C# (con lo que llaman):")
+                for k, v in [x for x in dentro.most_common() if nom(x[0])][:25]: print(f"    {100 * v / n:5.1f}%{nom(k)}")
 
 
 if __name__ == "__main__": main()

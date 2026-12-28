@@ -65,7 +65,9 @@ static jobject file_object(const char *path) {
 /*
  * SharedPreferences (PlayerPrefs): one key=value text file per preferences name
  */
-#define MAX_PREFS 512
+// Each mode of the game saves some 250 of its own. With 512 there was room for two: past that, what was
+// new was dropped without a word
+#define MAX_PREFS 4096
 
 typedef struct {
     char key[128];
@@ -207,13 +209,22 @@ static pref *pref_find(const char *key) {
     return NULL;
 }
 
+int na_prefs_int(const char *key, int otherwise) { // for na_trophy.c
+    pref *p = pref_find(key);
+    return p ? atoi(p->value) : otherwise;
+}
+
 static void pref_set(const char *key, char type, const char *value) {
     pref *p = pref_find(key);
     if (!p) {
         for (int i = 0; i < n_prefs; i++)
             if (!prefs[i].value) { p = &prefs[i]; break; }
         if (!p && n_prefs < MAX_PREFS) p = &prefs[n_prefs++];
-        if (!p) return;
+        if (!p) {
+            l_warn("[prefs] no room for %s", key);
+            return;
+        }
+        memset(p->key, 0, sizeof(p->key)); // it may be the place of a removed one
         strncpy(p->key, key, sizeof(p->key) - 1);
     } else {
         free(p->value);
@@ -230,6 +241,8 @@ static void pref_remove(const char *key) {
     }
 }
 
+// It has no state of its own: one was made, and never freed, for each value saved
+static jobject shared_object(const char *cls);
 static jvalue prefs_call(const char *name, const jvalue *args, int argc) {
     jvalue r;
     r.j = 0;
@@ -254,7 +267,7 @@ static jvalue prefs_call(const char *name, const jvalue *args, int argc) {
     } else if (is(name, "contains")) {
         r.z = key && pref_find(key) ? JNI_TRUE : JNI_FALSE;
     } else if (is(name, "edit")) {
-        r.l = jo_new_object("android/content/SharedPreferences$Editor");
+        r.l = shared_object("android/content/SharedPreferences$Editor");
     } else if (is(name, "putString")) {
         char *v = jo_jstring_to_utf8((jstring)args[1].l);
         if (key) pref_set(key, 's', v ? v : "");
@@ -284,7 +297,7 @@ static jvalue prefs_call(const char *name, const jvalue *args, int argc) {
     }
     // put*/remove/clear return the editor itself
     if (strncmp(name, "put", 3) == 0 || is(name, "remove") || is(name, "clear"))
-        r.l = jo_new_object("android/content/SharedPreferences$Editor");
+        r.l = shared_object("android/content/SharedPreferences$Editor");
     free(key);
     return r;
 }
@@ -577,7 +590,7 @@ jvalue jo_java_call(const char *cls, const char *name, const char *sig,
     } else if (is(name, "getExternalStorageState")) {
         r.l = jstr("mounted");
     } else if (is(name, "getSharedPreferences") || is(name, "getDefaultSharedPreferences") || is(name, "getPreferences")) {
-        r.l = jo_new_object("android/content/SharedPreferences");
+        r.l = shared_object("android/content/SharedPreferences");
 
     // java.io.File
     } else if (is(sc, "java/io/File") && (is(name, "getPath") || is(name, "getAbsolutePath") ||

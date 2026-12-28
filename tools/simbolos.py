@@ -94,4 +94,4 @@ def main():
         print(a, "fuera del código C#" if i < 0 else f"{tabla[i][1]}+0x{v - dirs[i]:x} [{tabla[i][2]}]")
 
 
-main()
+if __name__ == "__main__": main()

@@ -21,6 +21,7 @@
 #include "na_input.h"
 #include "na_game.h"
 #include "na_menu.h"
+#include "na_trophy.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -300,6 +301,9 @@ static float aim_x = 700, aim_y = 300;
 // The game aims the gun at a point. From the bottom edge, further down brings the point
 // towards the player: steeper, for zombies on the floor nearby, as a finger would
 static float aim_slide = 0;
+// And from there, the point goes on down below the screen, up to the steepest angle the game allows (70 degrees)
+#define AIM_BELOW 700
+static float aim_below = 0;
 
 static float stick(int v) { // dead zone, then finer near the center
     float d = (v - 128) / 127.0f;
@@ -319,6 +323,12 @@ static void play_controls(uint32_t b, touch_point *now, int *n) {
     cursor_until = 0;
     if (dx || dy) {
         aim_x += dx;
+        if (aim_below > 0 || (dy > 0 && aim_y > SCREEN_H - 11 && aim_slide > aim_x - AIM_MIN_X - 1)) {
+            aim_below += dy * (1.5f + aim_below / 150.0f); // about the same angle each time
+            dy = 0;
+            if (aim_below < 0) aim_below = 0;
+            if (aim_below > AIM_BELOW) aim_below = AIM_BELOW;
+        }
         if (dy < 0 && aim_slide > 0) { // up again: first back the same way
             aim_slide += dy;
             dy = aim_slide < 0 ? aim_slide : 0;
@@ -331,12 +341,15 @@ static void play_controls(uint32_t b, touch_point *now, int *n) {
         if (aim_y > SCREEN_H - 10) aim_y = SCREEN_H - 10;
         if (aim_slide > aim_x - AIM_MIN_X) aim_slide = aim_x - AIM_MIN_X;
         if (aim_slide < 0) aim_slide = 0;
-        if (!(b & SCE_CTRL_RTRIGGER)) na_game_aim(aim_x - aim_slide, aim_y);
+        na_game_aim_hold(1, aim_x - aim_slide, aim_y + aim_below);
+        na_game_aim(aim_x - aim_slide, aim_y + aim_below);
     } else if (*n > 0 && now[0].x > AIM_MIN_X) { // aimed by touch: go on from there
         aim_x = now[0].x;
         aim_y = now[0].y;
-        aim_slide = 0;
+        aim_slide = aim_below = 0;
     }
+    // The finger that shoots stays on the screen, clear of the buttons; the aim is the one of the stick
+    na_game_aim_hold((b & SCE_CTRL_RTRIGGER) != 0, aim_x - aim_slide, aim_y + aim_below);
     if (b & SCE_CTRL_RTRIGGER) add_finger(now, n, 200, aim_x - aim_slide, aim_y);
     float lx = stick(last_pad.lx);
     if (game.can_move) {
@@ -364,12 +377,15 @@ static void poll_touch(void) {
     }
     uint32_t b = read_buttons() | scripted_buttons();
     na_game_poll(&game);
+    if (!game.playing) na_menu_credit();
+    na_trophy_frame(game.playing);
     if (game.playing) {
         frame_shown = 0;
         na_menu_leave();
         hud_toggle(b & ~pad_buttons);
         play_controls(b, now, &n_now);
     } else {
+        na_game_aim_hold(0, 0, 0);
         float x, y;
         if (menu_controls(b, td.reportNum > 0, &x, &y)) add_finger(now, &n_now, 200, x, y); // real ones are 0..127
     }

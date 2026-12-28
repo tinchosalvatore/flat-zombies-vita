@@ -14,6 +14,7 @@ int na_menu_update(int want);                  // every frame; want: select some
 int na_menu_tap_point(float *x, float *y);     // where a finger presses the selected control
 int na_menu_frame(int *x0, int *y0, int *x1, int *y1); // its outline, for drawing
 
+void na_menu_credit(void);                     // every frame: who made the port, next to the game's version
 void na_menu_hide_hud(int hide);               // the level's on-screen buttons; they keep working
 
 #endif

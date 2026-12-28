@@ -14,6 +14,7 @@
 #include "na_menu.h"
 #include "na_game.h"
 #include "na_modules.h"
+#include "na_trophy.h"
 #include "utils/logger.h"
 
 #include <stdint.h>
@@ -107,8 +108,12 @@ static void mute_music(void *menu) {
     l_info("[MENU] music %s", music ? "muted" : "not found");
 }
 
+static int menu_opened = 0; // for the credit: the menu's texts are looked for again
+
 static void menu_awake_muted(void *self, void *method) {
     menu_awake(self, method);
+    menu_opened = 1;
+    na_trophy_new_level();
     mute_music(self);
 }
 
@@ -190,6 +195,79 @@ void na_menu_look_up(void) {
     void *found = na_game_call(search, NULL, type_object(class_menu), NULL);
     for (int i = 0; found && i < *(int *)((uint8_t *)found + 12); i++)
         mute_music(((void **)((uint8_t *)found + 16))[i]);
+    menu_opened = 1;
+}
+
+/*
+ * The port's credit, on the same line as the game's name and version at the bottom of the main menu; the
+ * game's own author is at the right of it. The game writes that text after the menu opens, and again when the language
+ * changes, so it is looked at twice a second and completed if the credit is not there.
+ */
+#define CREDIT "  |  PS Vita port by tinchosalvatore"
+typedef struct { void *klass, *monitor; int length; uint16_t chars[]; } string;
+
+static int starts_with(const string *s, const char *with) {
+    int n = strlen(with);
+    if (!s || s->length < n) return 0;
+    for (int i = 0; i < n; i++) if (s->chars[i] != (uint8_t)with[i]) return 0;
+    return 1;
+}
+
+void na_menu_credit(void) {
+    static void *(*string_new)(const char *) = NULL;
+    static void (*gchandle_free)(uint32_t) = NULL;
+    static string *(*get_text)(void *, void *);
+    static void *m_set, *m_overflow, *m_search, *type_text;
+    static void *label = NULL;
+    static uint32_t handle = 0;
+    static int state = 0, wait = 0, tries = 0;
+    if (!ready || state < 0 || ++wait < 30) return;
+    wait = 0;
+    if (!state) {
+        void *text = na_game_class("UnityEngine.UI", "Text");
+        string_new = (void *)na_module_symbol(NA_LIB_IL2CPP, "il2cpp_string_new");
+        gchandle_free = (void *)na_module_symbol(NA_LIB_IL2CPP, "il2cpp_gchandle_free");
+        get_text = text ? has(text, "get_text", 0, NULL) : NULL;
+        m_set = text ? has(text, "set_text", 1, NULL) : NULL;
+        m_overflow = text ? has(text, "set_horizontalOverflow", 1, NULL) : NULL;
+        m_search = has(na_game_class("UnityEngine", "Object"), "FindObjectsOfType", 1, "System.Type");
+        if (get_text) get_text = *(void **)get_text; // MethodInfo.methodPointer
+        state = string_new && gchandle_free && get_text && m_set && m_overflow && m_search ? 1 : -1;
+        if (state < 0) {
+            l_warn("[MENU] credit: not available");
+            return;
+        }
+        type_text = type_object(text);
+    }
+    if (menu_opened) {
+        menu_opened = 0;
+        tries = 10;
+    }
+    if (!na_game_alive(label)) {
+        if (handle) gchandle_free(handle);
+        handle = 0;
+        label = NULL;
+        if (tries <= 0) return;
+        tries--;
+        uint8_t *all = na_game_call(m_search, NULL, type_text, NULL);
+        for (int i = 0; all && !label && i < *(int *)(all + 12); i++) {
+            void *t = ((void **)(all + 16))[i];
+            if (na_game_alive(t) && starts_with(get_text(t, NULL), "Flat Zombies: Cleanup")) label = t;
+        }
+        if (!label) return;
+        handle = gchandle_new(label, 0);
+    }
+    string *s = get_text(label, NULL);
+    int n = s ? s->length : 0, c = strlen(CREDIT);
+    if (!starts_with(s, "Flat Zombies: Cleanup") || n > 90) return;
+    if (n >= c && s->chars[n - 1] == 'e' && s->chars[n - c + 2] == '|') return; // already there
+    char line[160];
+    for (int i = 0; i < n; i++) line[i] = s->chars[i] < 128 ? s->chars[i] : ' ';
+    strcpy(line + n, CREDIT);
+    int overflow = 1; // HorizontalWrapMode.Overflow: the box is as wide as the version alone
+    na_game_call(m_overflow, label, &overflow, NULL);
+    na_game_call(m_set, label, string_new(line), NULL);
+    l_info("[MENU] credit: \"%s\"", line);
 }
 
 static void *in_parent(void *component, void *type) {

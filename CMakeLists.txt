@@ -116,7 +116,11 @@ set(SOURCES
     source/na_count.c
     source/na_sync.c
     source/na_sample.c
+    source/na_spawn.c
+    source/na_lookup.c
+    source/na_alloc.c
     source/na_tune.c
+    source/na_trophy.c
     source/na_aaudio.c
     source/na_android.c
     source/na_apk.c
@@ -301,6 +305,8 @@ target_link_libraries(${CMAKE_PROJECT_NAME}
                       SceAudio_stub
                       SceAudioIn_stub
                       SceCommonDialog_stub
+                      SceNpTrophy_stub
+                      SceSysmodule_stub
                       SceDisplay_stub
                       SceKernelDmacMgr_stub
                       SceFios2_stub
@@ -312,8 +318,18 @@ target_link_libraries(${CMAKE_PROJECT_NAME}
                       )
 
 vita_create_self(eboot.bin ${CMAKE_PROJECT_NAME} UNSAFE NOASLR)
-# LiveArea images in extras/livearea: plain placeholders, no game art
-set(LIVEAREA_DIR "${CMAKE_SOURCE_DIR}/extras/livearea" CACHE PATH "Folder with icon0/pic0/bg0/startup.png and template.xml")
+# LiveArea images: those made from the user's own APK (tools/portadas.py, outside git) or, without
+# them, the plain placeholders in extras/livearea, which carry no game art
+set(LIVEAREA_DIR "${CMAKE_SOURCE_DIR}/extras/livearea")
+if (EXISTS "${CMAKE_SOURCE_DIR}/datos/portadas/template.xml")
+  set(LIVEAREA_DIR "${CMAKE_SOURCE_DIR}/datos/portadas")
+endif()
+message(STATUS "LiveArea images: ${LIVEAREA_DIR}")
+# Trophies: made by tools/trofeos.py, also outside git. The game runs without them
+set(TROPHY_FILE "")
+if (EXISTS "${CMAKE_SOURCE_DIR}/datos/trofeos/TROPHY.TRP")
+  set(TROPHY_FILE ${CMAKE_SOURCE_DIR}/datos/trofeos/TROPHY.TRP sce_sys/trophy/${VITA_TITLEID}_00/TROPHY.TRP)
+endif()
 
 vita_create_vpk(${VITA_VPKNAME}.vpk ${VITA_TITLEID} eboot.bin
                 VERSION ${VITA_VERSION}
@@ -328,6 +344,7 @@ vita_create_vpk(${VITA_VPKNAME}.vpk ${VITA_TITLEID} eboot.bin
                 ${LIVEAREA_DIR}/startup.png sce_sys/livearea/contents/startup.png
                 ${LIVEAREA_DIR}/bg0.png sce_sys/livearea/contents/bg0.png
                 ${LIVEAREA_DIR}/template.xml sce_sys/livearea/contents/template.xml
+                ${TROPHY_FILE}
                 )
 
 add_custom_target(send

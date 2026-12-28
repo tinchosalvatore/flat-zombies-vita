@@ -185,7 +185,10 @@ int na_gc_signal(pthread_t t, int sig) {
         stopping = 1;
         if (s) s->suspended = 1; // from here on it cannot leave a blocking call
         __sync_synchronize();
-        while (!s || !s->parked) {
+        // Read once: a thread that is waking up clears `parked`, sees `suspended` and puts the same one
+        // back. Reading it again in between gave the collector a null stack ("sp not set!", abort).
+        na_park *parked;
+        while (!s || !(parked = *(na_park *volatile *)&s->parked)) {
             unsigned us = 100000;
             sceKernelWaitLwCond(&cond, &us);
             s = find(t);
@@ -197,7 +200,7 @@ int na_gc_signal(pthread_t t, int sig) {
             }
         }
         stopping = 0;
-        g->stack_ptr = s->parked;
+        g->stack_ptr = parked;
         __sync_synchronize();
         g->last_stop_count = count & ~1u;
         ack = 1;
@@ -234,4 +237,48 @@ void na_gc_stress(int frame) {
     if (t > worst) worst = t;
     if (++runs % 50 == 0)
         l_info("[GC] %d forced collections, average %u us, worst %u us", runs, (unsigned)(total / runs), (unsigned)worst);
+}
+
+/*
+ * A collection stops the game some 100 ms on the console, and it comes when enough garbage has piled up: often in the middle of a fight.
+ * With no zombie alive (na_lookup.c tells) and more than CALM_KB piled up since the last one, it is done then. sin_gc_calma.txt: never.
+ */
+#define CALM_KB 1024
+#define CALM_US 15000000ull
+static volatile int calm = 0;
+static uint32_t calm_runs = 0, calm_worst = 0;
+
+void na_gc_calm(void) { if (!calm) calm = 1; }
+void na_gc_level(void) { calm = 2; } // a level begins: loading left several MB
+
+// Between two frames
+void na_gc_frame(void) {
+    static int on = -1;
+    static void (*collect)(int) = NULL;
+    static int64_t (*used)(void) = NULL;
+    static uint32_t least = 0, enough = CALM_KB;
+    static uint64_t last = 0, apart = CALM_US;
+    if (!calm) return;
+    int begins = calm == 2;
+    calm = 0;
+    if (on < 0) {
+        collect = (void (*)(int))na_module_symbol(NA_LIB_IL2CPP, "il2cpp_gc_collect");
+        used = (int64_t (*)(void))na_module_symbol(NA_LIB_IL2CPP, "il2cpp_gc_get_used_size");
+        on = ready && collect && used && !file_exists(DATA_PATH "sin_gc_calma.txt");
+        if (file_exists(DATA_PATH "gc_calma_ya.txt")) enough = 16, apart = 2000000; // test
+        l_info("[GC] collecting while no zombie is near: %s", on ? "yes" : "no");
+    }
+    if (!on) return;
+    uint32_t now = (uint32_t)(used() >> 10);
+    if (!least || now < least) least = now; // the game's own collections show here
+    if (!begins && now - least < enough) return;
+    uint64_t t = sceKernelGetProcessTimeWide();
+    if (!begins && last && t - last < apart) return;
+    collect(2);
+    last = sceKernelGetProcessTimeWide();
+    least = (uint32_t)(used() >> 10);
+    calm_runs++;
+    if (last - t > calm_worst) calm_worst = (uint32_t)(last - t);
+    l_info("[GC] calm collection %u: %u KB to %u KB in %u us (worst %u)", (unsigned)calm_runs, (unsigned)now, (unsigned)least,
+           (unsigned)(last - t), (unsigned)calm_worst);
 }

@@ -47,6 +47,7 @@
 #include "na_stats.h"
 volatile na_frame_stats na_stats;
 int na_main_thread = 0;
+int na_measure = 0;
 
 void na_java_tick(void); // na_java.c
 void na_gl_log_memory(void); // na_gles3.c
@@ -57,13 +58,15 @@ void na_gl_log_memory(void); // na_gles3.c
 #include "utils/logger.h"
 #include "utils/utils.h"
 #include "reimpl/controls.h"
+#include "na_trophy.h"
 
 // Unity's heap and il2cpp's GC heap come from newlib. The app gets ~365 MB in
 // extended mode (ATTRIBUTE2=12); outside the heap the libraries need ~58 MB,
 // plus a 41 MB temporary buffer while libil2cpp.so is read, plus stacks and
-// vitaGL. 300 MB left too little for loading; with 192 MB the log showed
-// 100 MB still free after loading, so 248 MB leaves ~44 MB of margin.
-int _newlib_heap_size_user = 248 * 1024 * 1024;
+// vitaGL. 300 MB left too little for loading: with 248 MB, 16 MB were free at the
+// worst moment (libil2cpp.so and its copy), so 258 MB leaves 6. After loading
+// vitaGL takes all but 8 MB of what is left (glutil.c).
+int _newlib_heap_size_user = 258 * 1024 * 1024;
 
 #ifdef USE_SCELIBC_IO
 int sceLibcHeapSize = 4 * 1024 * 1024;
@@ -86,11 +89,13 @@ static int watchdog_thread(SceSize args, void *argp) {
         log_flush();
         // read the last activity first: a frame finishing in between must not
         // look like one far in the future (that underflowed into a false alarm)
+        static uint64_t seen = 0;
+        static int stuck_s = 0; // counted here, not with the clock: the console may have been asleep
         uint64_t last = log_last_activity_us > last_frame_us ? log_last_activity_us : last_frame_us;
-        uint64_t now = sceKernelGetProcessTimeWide();
-        if (last > now) last = now;
+        stuck_s = last == seen ? stuck_s + 1 : 0;
+        seen = last;
         static int ticks = 0;
-        if (++ticks % 10 == 0) { // every 10 s, also while stuck (doesn't count as progress)
+        if (na_measure && ++ticks % 10 == 0) { // every 10 s, also while stuck (doesn't count as progress)
             uint64_t saved = log_last_activity_us;
             na_gl_log_memory();
             log_last_activity_us = saved;
@@ -102,7 +107,7 @@ static int watchdog_thread(SceSize args, void *argp) {
         int combo = (pad.buttons & (SCE_CTRL_LTRIGGER | SCE_CTRL_RTRIGGER | SCE_CTRL_SELECT)) ==
                     (SCE_CTRL_LTRIGGER | SCE_CTRL_RTRIGGER | SCE_CTRL_SELECT);
         combo_s = combo ? combo_s + 1 : 0;
-        if (combo_s >= 3 || (last && now - last > 45ULL * 1000 * 1000)) {
+        if (combo_s >= 3 || (last && stuck_s >= 45)) {
             if (combo_s >= 3) l_fatal("L+R+SELECT: crashing on purpose for a core dump.");
             else l_fatal("Watchdog: no progress for 45 s, crashing on purpose for a core dump.");
             na_gl_log_memory();
@@ -142,7 +147,8 @@ int main() {
             }
         }
     }
-    l_info("Flat Zombies loader starting (built " __DATE__ " " __TIME__ ").");
+    na_measure = file_exists(DATA_PATH "medir.txt");
+    l_info("Flat Zombies loader starting (built " __DATE__ " " __TIME__ ")%s.", na_measure ? ", measuring" : "");
 
     if (!file_exists(DATA_PATH "base.apk"))
         fatal_error("Missing game file:\n%sbase.apk\n\nCopy the game's APK there (renamed to base.apk).", DATA_PATH);
@@ -156,11 +162,13 @@ int main() {
     sceTouchSetSamplingState(SCE_TOUCH_PORT_FRONT, SCE_TOUCH_SAMPLING_STATE_START);
     sceCtrlSetSamplingMode(SCE_CTRL_MODE_ANALOG_WIDE);
 
+    na_trophy_load();
     gl_init();
     l_info("vitaGL initialized.");
     glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
     glClear(GL_COLOR_BUFFER_BIT);
     vglSwapBuffers(GL_FALSE);
+    na_trophy_setup();
 
 #ifndef NA_RELEASE
     SceUID wd = sceKernelCreateThread("watchdog", watchdog_thread, 0x10000100 + 10, 0x4000, 0, 0, NULL);
@@ -183,17 +191,18 @@ int main() {
         na_java_tick();
         int swaps_before = na_egl_swap_count;
         na_gc_stress(frame);
+        na_gc_frame();
         if (frame == 200) na_dump_classes();
-        if (frame == 250) na_prof_hook_stages();
+        if (frame == 250 && na_measure) na_prof_hook_stages();
         if (frame == 255) na_tune_start();
-        if (frame == 260) na_sync_bench();
+        if (frame == 260 && na_measure) na_sync_bench();
         if (frame == 270) na_sample_start();
         uint64_t port_us = sceKernelGetProcessTimeWide() - frame_t0;
         (void)port_us;
         na_tune_frame();
         int r = na_unity_frame();
 #ifndef NA_RELEASE
-        if (frame < 5 || frame % 600 == 0)
+        if (frame < 5 || (na_measure && frame % 600 == 0))
         {
             // speed of the last 600 frames, and what the port itself took of them
             static uint64_t t600 = 0;
@@ -216,7 +225,7 @@ int main() {
         // Hitches: frames over 50 ms, with what they spent their time on
         static int hitches = 0;
         uint32_t ft = last_frame_us ? (uint32_t)((now_us - last_frame_us) / 1000) : 0;
-        if (ft > 50 && frame > 300 && hitches < 300) {
+        if (na_measure && ft > 50 && frame > 300 && hitches < 300) {
             hitches++;
             l_info("[HITCH] frame %d: %u ms (textures %u in %u ms, shaders %u in %u ms, reads %u KB in %u ms, "
                    "swap %u ms, fence waits %u ms)", frame, ft, na_stats.tex_n, na_stats.tex_us / 1000,
@@ -239,7 +248,8 @@ int main() {
         if (work > work_max) work_max = work;
         if (na_stats.gc_us > gc_max) gc_max = na_stats.gc_us;
         if (work > 16667) over++;
-        if (++n == 300) {
+        if (++n == 300 && !na_measure) n = 0;
+        else if (n == 300) {
             uint32_t total = (uint32_t)((sceKernelGetProcessTimeWide() - t_start) / 1000);
             l_info("[PERF] frame %d: %u fps; work %u us average, %u us worst, %u of 300 over 16.7 ms; %u draws in %u us; input and looper %u us, fences %u us, swap %u us; "
                    "gc %u times, %u us in all, %u us worst", frame, total ? 300000 / total : 0, (unsigned)(work_sum / n),

@@ -4,6 +4,11 @@
  * leaves it out (README.md), to tell on the console which one does what.
  */
 #include "na_tune.h"
+#include "na_game.h"
+void na_spawn_start(void); // na_spawn.c
+void na_spawn_report(void);
+void na_lookup_report(void); // na_lookup.c
+void na_alloc_report(void);  // na_alloc.c
 #include "na_modules.h"
 #include "na_sample.h"
 #include "na_stats.h"
@@ -16,6 +21,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <malloc.h>
 #include <math.h>
 
 int ku_compat_emulated(void); // ku_compat.c
@@ -103,6 +109,70 @@ static void *events_na(void *clip, void *method) {
     return events;
 }
 
+/*
+ * Animator.parameters: when a dead zombie's ragdoll is turned off the game goes through it calling this
+ * up to six times per parameter, and each call makes the whole array again (100 to 200 ms in all, a hitch per dead zombie on
+ * the console). It is only read, so the array is made once per frame and animator.
+ */
+extern volatile int na_egl_swap_count;
+static uint32_t params_n = 0, params_made = 0;
+__attribute__((used)) uintptr_t na_tune_params_rest;
+void *params_real(void *animator, void *method);
+__asm__(".text\n.arm\n.align 2\n"
+        ".type params_real, %function\nparams_real: push {r4, r5, r11, lr}\n ldr r12, =na_tune_params_rest\n ldr r12, [r12]\n"
+        " ldr r4, [r12, #0x84]\n bx r12\n.ltorg\n");
+
+static void *params_na(void *animator, void *method) {
+    static void *animator_kept = NULL, *native_kept = NULL, *array = NULL;
+    static uint32_t handle = 0;
+    static int frame = -1;
+    params_n++;
+    void *native = animator ? *(void **)((uint8_t *)animator + 8) : NULL;
+    if (!native || sceKernelGetThreadId() != na_main_thread) return params_real(animator, method);
+    if (array && frame == na_egl_swap_count && animator_kept == animator && native_kept == native) return array;
+    void *made = params_real(animator, method);
+    params_made++;
+    if (handle) handle_free(handle);
+    handle = made ? handle_new(made, 0) : 0;
+    array = made;
+    animator_kept = animator;
+    native_kept = native;
+    frame = na_egl_swap_count;
+    return made;
+}
+
+/*
+ * A shot that goes through many zombies took 100 to 250 ms: each pellet and each body it crosses adds a hole
+ * and its blood. Past HITS_US in one frame, the damage of the rest goes on as always, without holes or blood. For the hole, the
+ * game has a way out of its own (its option without holes): the same point is returned.
+ */
+#define HITS_US 9000
+static uint32_t hits_n = 0, hits_skipped = 0;
+__attribute__((used)) uintptr_t na_tune_hole_rest, na_tune_effect_rest;
+__attribute__((used)) int na_tune_hits_over(void) {
+    static int frame = -1;
+    static uint64_t since;
+    uint64_t now = sceKernelGetProcessTimeWide();
+    hits_n++;
+    if (frame != na_egl_swap_count) {
+        frame = na_egl_swap_count;
+        since = now;
+        return 0;
+    }
+    if (now - since < HITS_US) return 0;
+    hits_skipped++;
+    return 1;
+}
+void hole_stub(void);
+void effect_stub(void);
+__asm__(".text\n.arm\n.align 2\n"
+        ".type hole_stub, %function\nhole_stub: push {r0-r3, r12, lr}\n bl na_tune_hits_over\n cmp r0, #0\n pop {r0-r3, r12, lr}\n"
+        " ldrne r1, [sp]\n strne r3, [r0]\n strne r1, [r0, #4]\n bxne lr\n"
+        " push {r4, r5, r6, r7, r8, r9, r10, r11, lr}\n sub sp, sp, #4\n ldr r12, =na_tune_hole_rest\n ldr pc, [r12]\n"
+        ".type effect_stub, %function\neffect_stub: push {r0-r3, r12, lr}\n bl na_tune_hits_over\n cmp r0, #0\n pop {r0-r3, r12, lr}\n"
+        " bxne lr\n"
+        " sub sp, sp, #12\n push {r4, r5, r6, r7, r8, r9, r10, r11, lr}\n ldr r12, =na_tune_effect_rest\n ldr pc, [r12]\n.ltorg\n");
+
 // Box2D asks for one per body and step: single precision, good to about 1e-7
 // (-ffast-math would join the three steps of the subtraction and lose it)
 __attribute__((pcs("aapcs"), optimize("no-fast-math"))) void na_sincosf(float x, float *s, float *c) {
@@ -118,7 +188,7 @@ __attribute__((pcs("aapcs"), optimize("no-fast-math"))) void na_sincosf(float x,
 }
 
 // Sends an ARM function of libil2cpp to ours; its first two instructions must be `old`
-static int redirect(uint32_t offset, const uint32_t old[2], void *to, uintptr_t *rest) {
+int na_tune_redirect(uint32_t offset, const uint32_t old[2], void *to, uintptr_t *rest) {
     uint32_t *at = (uint32_t *)(na_libs[NA_LIB_IL2CPP].load_addr + offset);
     if (memcmp(at, old, 8) != 0) {
         l_warn("[TUNE] I+%x: not the expected code", (unsigned)offset);
@@ -277,10 +347,168 @@ static void keep_pass(uintptr_t unity) {
     l_info("[TUNE] same material not applied again: %s", memcmp(at, jump, 8) == 0 ? "yes" : "the write did not take");
 }
 
+/*
+ * Pieces of zombies. Each piece has its own copy of the material "Custom/HoleInBodyMobile" (where
+ * its wounds are), so the case above never happens for them, and the whole material is applied each
+ * time: keywords, shader, blending... all as it was. Of that shader no property is part of the
+ * render state: the 17 are uniforms and textures. So with the same shader, keywords and pass, it is enough
+ * to hand the new material's table to the graphics device, as is done with the properties of
+ * each object, and to go on as if the material were the one before. U+777d6c is where the loop
+ * compares the materials; what it checks after that (lights, stencil...) still can apply all.
+ * The shader is known by one of its properties; sin_valores.txt leaves this out.
+ */
+__attribute__((used)) uintptr_t na_tune_values_rest;
+static int hole_name = -1; // PositionHole0
+static uint32_t values_set = 0, values_equal = 0, values_no = 0;
+
+static int values_every_other = 0; // test (alternar_valores.txt): off in every other screenshot, to compare them in a paused game
+
+static int same_but_values(const uint32_t *a, const uint32_t *b) {
+    const unity_sheet *x = (const unity_sheet *)(a + 16), *y = (const unity_sheet *)(b + 16);
+    // shader, keywords (+16: 16 bits, then six never written; the bits and their count from +24 on), and
+    // the rest of what U+34aa68 reads of a material
+    if (a[3] != b[3] || (uint16_t)a[4] != (uint16_t)b[4] || memcmp(a + 6, b + 6, 6 * 4) != 0 || a[14] != b[14] || a[50] != b[50] || a[53] != b[53] || x->flag != y->flag) return 0;
+    if (x->names.size != y->names.size || x->entries.size != y->entries.size || x->values.size != y->values.size ||
+        memcmp(x->names.data, y->names.data, x->names.size * 4) != 0 ||
+        memcmp(x->entries.data, y->entries.data, x->entries.size * 8) != 0) return 0;
+    for (uint32_t i = 0; i < x->names.size; i++)
+        if (((const int *)x->names.data)[i] == hole_name) return 1;
+    return 0;
+}
+
+// The material before is at +148, its shader at +128, pass and flags at +144, and at +140 what node +228 says
+__attribute__((used)) void na_tune_values(uint32_t *sp) {
+    extern volatile int na_egl_swap_count;
+    if (values_every_other && ((na_egl_swap_count + 75) / 150) % 2) return;
+    const uint32_t *now = (const uint32_t *)(uintptr_t)sp[224 / 4], *before = (const uint32_t *)(uintptr_t)sp[148 / 4];
+    if (hole_name < 0 || !now || !before || sp[232 / 4] != sp[128 / 4] || sp[236 / 4] != sp[144 / 4] || sp[240 / 4] != sp[140 / 4]) return;
+    if (!same_but_values(now, before)) {
+        values_no++;
+        return;
+    }
+    if (sp[1020 / 4]) { // what is waiting to be drawn has the values of before
+        void (*flush)(void *, uintptr_t, uint32_t, uint32_t) = (void *)(na_libs[NA_LIB_UNITY].load_addr + 0x774500);
+        flush((uint8_t *)sp + 836, sp[1012 / 4], sp[1020 / 4], sp[1056 / 4]);
+        sp[1020 / 4] = 0;
+    }
+    const unity_sheet *x = (const unity_sheet *)(now + 16), *y = (const unity_sheet *)(before + 16);
+    if (memcmp(x->values.data, y->values.data, x->values.size) != 0) {
+        void *device = (void *)(uintptr_t)sp[188 / 4];
+        void (*set_properties)(void *, const void *) = (*(void (***)(void *, const void *))device)[0x10c / 4];
+        set_properties(device, x);
+        values_set++;
+    } else values_equal++;
+    sp[148 / 4] = sp[224 / 4];
+    sp[(836 + 276) / 4] = sp[224 / 4]; // the batch's material
+}
+void na_tune_values_stub(void);
+__asm__(".text\n.arm\n.align 2\n.type na_tune_values_stub, %function\nna_tune_values_stub:\n"
+        " ldr r3, [sp, #148]\n cmp r1, r3\n beq 1f\n push {r0-r3, r12, lr}\n add r0, sp, #24\n bl na_tune_values\n"
+        " pop {r0-r3, r12, lr}\n ldr r3, [sp, #148]\n"
+        "1: ldr r12, =na_tune_values_rest\n ldr r12, [r12]\n cmp r1, r3\n bx r12\n.ltorg\n");
+
+static void set_only_values(uintptr_t unity) {
+    if (file_exists(DATA_PATH "sin_valores.txt")) {
+        l_info("[TUNE] left out by sin_valores.txt");
+        return;
+    }
+    uint32_t *at = (uint32_t *)(unity + 0x777d6c);
+    static const uint32_t old[2] = { 0xE59D3094, 0xE1510003 }; // ldr r3, [sp, #148]; cmp r1, r3
+    if (memcmp(at, old, 8) != 0) {
+        l_warn("[TUNE] values of the material: not the expected code (%x %x)", (unsigned)at[0], (unsigned)at[1]);
+        return;
+    }
+    na_tune_values_rest = unity + 0x777d74;
+    values_every_other = file_exists(DATA_PATH "alternar_valores.txt");
+    __sync_synchronize();
+    uint32_t jump[2] = { 0xE51FF004, (uint32_t)(uintptr_t)na_tune_values_stub };
+    kuKernelCpuUnrestrictedMemcpy(at, jump, 8);
+    if (memcmp(at, jump, 8) != 0 && ku_compat_emulated()) memcpy(at, jump, 8);
+    kuKernelFlushCaches(at, 8);
+    l_info("[TUNE] only the values of materials alike: %s", memcmp(at, jump, 8) == 0 ? "yes" : "the write did not take");
+}
+
+/*
+ * Why the material is applied: what differs from the sprite before (medir_materiales.txt).
+ * U+777d98 is reached by every object that doesn't go on with the state already set.
+ */
+__attribute__((used)) uintptr_t na_tune_apply_rest;
+static uint32_t why[6]; // all, material, shader, pass and flags, +240, none of them
+#define SEEN 40
+static struct { const uint32_t *mat; uint32_t shader, n; } seen[SEEN];
+__attribute__((used)) void na_tune_apply_count(const uint32_t *sp) {
+    int m = sp[224 / 4] != sp[148 / 4], s = sp[232 / 4] != sp[128 / 4], f = sp[236 / 4] != sp[144 / 4], l = sp[240 / 4] != sp[140 / 4];
+    why[0]++;
+    why[1] += m;
+    why[2] += s;
+    why[3] += f;
+    why[4] += l;
+    why[5] += !(m | s | f | l);
+    for (int i = 0; i < SEEN; i++) {
+        if (seen[i].mat && (seen[i].mat != (const uint32_t *)(uintptr_t)sp[224 / 4] || seen[i].shader != sp[232 / 4])) continue;
+        seen[i].mat = (const uint32_t *)(uintptr_t)sp[224 / 4];
+        seen[i].shader = sp[232 / 4];
+        seen[i].n++;
+        break;
+    }
+}
+void na_tune_apply_stub(void);
+__asm__(".text\n.arm\n.align 2\n.type na_tune_apply_stub, %function\nna_tune_apply_stub:\n"
+        " push {r0-r3, r12, lr}\n add r0, sp, #24\n bl na_tune_apply_count\n pop {r0-r3, r12, lr}\n"
+        " ldr r2, =na_tune_apply_rest\n ldr r2, [r2]\n str r2, [sp, #-4]\n ldr r2, [sp, #1020]\n cmp r2, #0\n ldr pc, [sp, #-4]\n.ltorg\n");
+
+static void count_applied(uintptr_t unity) {
+    if (!file_exists(DATA_PATH "medir_materiales.txt")) return;
+    uint32_t *at = (uint32_t *)(unity + 0x777d98);
+    static const uint32_t old[2] = { 0xE59D23FC, 0xE3520000 }; // ldr r2, [sp, #1020]; cmp r2, #0
+    if (memcmp(at, old, 8) != 0) return;
+    na_tune_apply_rest = unity + 0x777da0;
+    uint32_t jump[2] = { 0xE51FF004, (uint32_t)(uintptr_t)na_tune_apply_stub };
+    kuKernelCpuUnrestrictedMemcpy(at, jump, 8);
+    if (memcmp(at, jump, 8) != 0 && ku_compat_emulated()) memcpy(at, jump, 8);
+    kuKernelFlushCaches(at, 8);
+    l_info("[MAT] counting why materials are applied");
+}
+
+static void report_applied(int frames) {
+    if (!na_tune_apply_rest) return;
+    l_info("[MAT] per 100 frames: %u applied; material %u, shader %u, pass or flags %u, +240 %u, nothing %u", (unsigned)(why[0] * 100 / frames),
+           (unsigned)(why[1] * 100 / frames), (unsigned)(why[2] * 100 / frames), (unsigned)(why[3] * 100 / frames),
+           (unsigned)(why[4] * 100 / frames), (unsigned)(why[5] * 100 / frames));
+    static int dumped = 0;
+    for (int i = 0; i < SEEN && seen[i].mat; i++) {
+        const uint32_t *w = seen[i].mat, *o = NULL;
+        for (int j = 0; j < i && !o; j++)
+            if (seen[j].shader == seen[i].shader) o = seen[j].mat;
+        char line[400] = "";
+        int n = 0;
+        if (o && dumped < 3) { // against the first one of the same shader (544 bytes, and what it points to)
+            for (int k = 0; k < 136 && n < 200; k++)
+                if (w[k] != o[k]) n += snprintf(line + n, sizeof(line) - n, " %d", k * 4);
+            const unity_sheet *a = (const unity_sheet *)(w + 16), *b = (const unity_sheet *)(o + 16);
+            n += snprintf(line + n, sizeof(line) - n, " | names %d entries %d | values", a->names.size == b->names.size && !memcmp(a->names.data, b->names.data, a->names.size * 4),
+                          a->entries.size == b->entries.size && !memcmp(a->entries.data, b->entries.data, a->entries.size * 8));
+            if (a->values.size == b->values.size)
+                for (uint32_t k = 0; k < a->values.size / 4 && n < 320; k++) {
+                    uint32_t x = ((uint32_t *)a->values.data)[k], y = ((uint32_t *)b->values.data)[k];
+                    if (x != y) n += snprintf(line + n, sizeof(line) - n, " %u:%x/%x", (unsigned)k * 4, (unsigned)x, (unsigned)y);
+                }
+        }
+        const uint32_t *kw = (const uint32_t *)(uintptr_t)w[12];
+        l_info("[MAT]   %p shader %x: %u; keywords %u: %x %x %x %x;%s", w, (unsigned)seen[i].shader, (unsigned)(seen[i].n * 100 / frames),
+               (unsigned)w[14], kw ? (unsigned)kw[0] : 0, kw ? (unsigned)kw[1] : 0, kw ? (unsigned)kw[2] : 0, kw ? (unsigned)kw[3] : 0, line);
+    }
+    dumped += why[0] > 60u * frames;
+    memset(seen, 0, sizeof(seen));
+    memset(why, 0, sizeof(why));
+}
+
 void na_tune_early(void) {
     uintptr_t unity = na_libs[NA_LIB_UNITY].load_addr;
     if (!na_libs[NA_LIB_UNITY].loaded) return;
     keep_pass(unity);
+    set_only_values(unity);
+    count_applied(unity);
     if (file_exists(DATA_PATH "sin_sprites.txt")) {
         l_info("[TUNE] left out by sin_sprites.txt");
         return;
@@ -339,9 +567,27 @@ void na_tune_start(void) {
     static const uint32_t sample_old[2] = { 0xE92D4070, 0xE24DD008 }, events_old[2] = { 0xE92D4010, 0xE24DD008 };
     handle_new = (void *)na_module_symbol(NA_LIB_IL2CPP, "il2cpp_gchandle_new");
     handle_free = (void *)na_module_symbol(NA_LIB_IL2CPP, "il2cpp_gchandle_free");
-    if (redirect(0x2335f10, sample_old, sample_na, &na_tune_sample_rest)) l_info("[TUNE] SampleAnimation timed");
+    if (na_tune_redirect(0x2335f10, sample_old, sample_na, &na_tune_sample_rest)) l_info("[TUNE] SampleAnimation timed");
     if (handle_new && handle_free && !left_out(DATA_PATH "sin_eventos.txt") &&
-        redirect(0x2337a74, events_old, events_na, &na_tune_events_rest)) l_info("[TUNE] animation events kept");
+        na_tune_redirect(0x2337a74, events_old, events_na, &na_tune_events_rest)) l_info("[TUNE] animation events kept");
+
+    static const uint32_t params_old[2] = { 0xE92D4830, 0xE59F4080 }, hole_old[2] = { 0xE92D4FF0, 0xE24DD004 },
+                          effect_old[2] = { 0xE24DD00C, 0xE92D4FF0 };
+    if (handle_new && handle_free && !left_out(DATA_PATH "sin_parametros.txt") &&
+        na_tune_redirect(0x233ec94, params_old, params_na, &na_tune_params_rest)) l_info("[TUNE] animator parameters made once per frame");
+    if (!left_out(DATA_PATH "sin_tope_golpes.txt") && na_tune_redirect(0xac3cb0, hole_old, hole_stub, &na_tune_hole_rest) &&
+        na_tune_redirect(0xbb61e8, effect_old, effect_stub, &na_tune_effect_rest)) l_info("[TUNE] holes and blood: at most %d ms per frame", HITS_US / 1000);
+
+    na_spawn_start();
+
+    if (na_tune_values_rest) {
+        void *(*string_new)(const char *) = (void *)na_module_symbol(NA_LIB_IL2CPP, "il2cpp_string_new");
+        int (*property_id)(void *, void *) = (void *)(na_libs[NA_LIB_IL2CPP].load_addr + 0x237c4b0);
+        if (string_new && *(uint32_t *)(uintptr_t)property_id == 0xE92D4830) hole_name = property_id(string_new("PositionHole0"), NULL);
+        l_info("[TUNE] materials of the pieces: property %x", (unsigned)hole_name);
+    }
+
+    na_game_hooks();
 
     // The two threads that every frame waits for go before the job threads (below the sound)
     if (!left_out(DATA_PATH "sin_prioridad.txt")) {
@@ -359,7 +605,19 @@ void na_tune_report(int frames) {
     l_info("[TUNE] %u sprites per frame with the kept properties", (unsigned)(sprite_n / frames));
     l_info("[TUNE] materials per 100 frames: %u kept, %u applied (other properties)", (unsigned)(pass_kept * 100 / frames),
            (unsigned)(pass_applied * 100 / frames));
+    if (na_tune_values_rest)
+        l_info("[TUNE] materials alike per 100 frames: %u only their values, %u with the same ones, %u not alike", (unsigned)(values_set * 100 / frames),
+               (unsigned)(values_equal * 100 / frames), (unsigned)(values_no * 100 / frames));
+    values_set = values_equal = values_no = 0;
+    report_applied(frames);
     pass_kept = pass_applied = 0;
     sprite_n = 0;
+    if (params_n || hits_n)
+        l_info("[TUNE] parameters asked %u times, made %u; holes and blood %u, left out %u",
+               (unsigned)params_n, (unsigned)params_made, (unsigned)hits_n, (unsigned)hits_skipped);
+    na_spawn_report();
+    na_lookup_report();
+    na_alloc_report();
+    params_n = params_made = hits_n = hits_skipped = 0;
     sample_n = sample_us = events_n = events_made = 0;
 }

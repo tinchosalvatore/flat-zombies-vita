@@ -68,6 +68,7 @@ static EGLint egl_error = EGL_SUCCESS;
 static __thread EGLContext current_ctx = EGL_NO_CONTEXT;
 static __thread EGLSurface current_surf = EGL_NO_SURFACE;
 static int swap_interval = 1;
+void na_gl_pool_peak(void); // na_gles3.c
 volatile int na_egl_swap_count = 0;
 
 #define OK(v) do { egl_error = EGL_SUCCESS; return (v); } while (0)
@@ -284,6 +285,7 @@ EGLBoolean na_eglSwapBuffers(EGLDisplay dpy, EGLSurface surface) {
     if (shots && na_egl_swap_count % 150 == 149) na_gl_screenshot(na_egl_swap_count);
     uint64_t t0 = sceKernelGetProcessTimeWide();
     NA_PARK_BEGIN(pk); // waits for the display
+    na_gl_pool_peak();
     vglSwapBuffers(GL_FALSE);
     void na_scene_frame_end(int swap);
     na_scene_frame_end(na_egl_swap_count);

@@ -4,6 +4,8 @@ Loader para correr en PS Vita la versión Android de *Flat Zombies: Cleanup & De
 (Unity 6000.2.7f2, IL2CPP). Uso personal. **Este repositorio y el VPK no traen el juego**: los
 datos salen de tu propia APK.
 
+Juego original de PaVolDev; port a PS Vita de tinchosalvatore.
+
 ## Estado
 
 En Vita3K se juega con táctil y con botones: Office, Corridors, Hospital, Rooms, Defense y
@@ -49,9 +51,31 @@ cmake --build build -j12          # build/flatzombies.vpk
 ./venv/bin/python tools/preparar_datos.py apks/fz_2.0.8_dev.apk datos/
 ```
 
+Las portadas de la burbuja y la LiveArea salen del arte de tu APK, y se arman antes de correr `cmake`:
+
+```sh
+./venv/bin/python tools/portadas.py apks/fz_2.0.8_dev.apk datos/portadas
+```
+
+Sin ese paso el VPK lleva fondos lisos. Con él lleva imágenes del juego: es para uso propio.
+
+Lo mismo con los trofeos, que también usan ese arte para sus íconos:
+
+```sh
+./venv/bin/python tools/trofeos.py apks/fz_2.0.8_dev.apk datos/trofeos
+```
+
 `tools/para_consola.sh` arma `datos/consola/data/`, que se copia sobre `ux0:data/`: datos del juego,
 shaders ya compilados y el VPK para instalar. El registro queda en
 `ux0:data/flatzombies/log.txt`.
+
+## Trofeos
+
+El juego no trae trofeos: los 49 son del port y la lista está en `source/trofeos.def`. En la consola hace falta el
+plugin [NoTrpDrm](https://github.com/Rinnegatamante/NoTrpDrm) en la sección `*main` de `config.txt`; sin él se juega
+igual y lo ganado se entrega cuando esté. Las muertes totales, la plata y los niveles salen de la partida guardada, así que
+lo jugado antes cuenta. Las muertes por tipo de arma y las compras se cuentan desde que se instala esta versión, en
+`ux0:data/flatzombies/trofeos.txt`. Con `sin_trofeos.txt` no se usa nada de esto.
 
 ## Archivos de prueba
 
@@ -59,6 +83,7 @@ Archivos (vacíos, salvo aclaración) que se crean en `ux0:data/flatzombies/`:
 
 | Archivo | Efecto |
 |---|---|
+| `medir.txt` | **Enciende la medición**: informes cada 300 cuadros, tirones, muestras de pila y cronómetros. Sin él no hay nada de eso (cada informe frenaba el juego unos 30 ms). Casi todo lo que sigue y dice "registro" o "cuenta" lo necesita. |
 | `sin_shaders.txt` | Arranca sin `libshacccg.suprx`. No dibuja nada. |
 | `sin_gc.txt` | Apaga el recolector de basura y saltea los sprites de daño. |
 | `gc_estres.txt` | Fuerza una recolección completa cada 5 cuadros. |
@@ -77,7 +102,31 @@ Archivos (vacíos, salvo aclaración) que se crean en `ux0:data/flatzombies/`:
 | `sin_prioridad.txt` | Los hilos principal y de dibujo quedan con la prioridad de los demás. |
 | `sin_sprites.txt` | Vuelve a armar la tabla de propiedades de cada sprite en cada cuadro. |
 | `sin_pase.txt` | Vuelve a aplicar el material en cada sprite, aunque sea el mismo que el anterior. |
-| `resolucion.txt` | No va vacío: `960`, `720` (lo normal) o `640`, ancho de la escena (también se cambia jugando, con L + R + Arriba). |
+| `sin_valores.txt` | Vuelve a aplicar el material entero en cada pieza de zombi, aunque solo cambien sus valores. |
+| `alternar_valores.txt` | Apaga lo anterior en una de cada dos capturas, para compararlas con el juego en pausa. |
+| `medir_materiales.txt` | Cuenta por qué se aplica cada material y en qué difieren sus copias (`[MAT]`). |
+| `sin_parametros.txt` | Vuelve a armar la lista de parámetros del animador en cada consulta (tirón por cada zombi muerto). |
+| `sin_tope_golpes.txt` | Sin el tope de 9 ms por cuadro para los agujeros y la sangre de un disparo. |
+| `sin_copias.txt` | Los zombis se vuelven a crear en plena pelea y no durante la carga (`[SPAWN]`). |
+| `sin_gotas.txt` | Las gotas de sangre se crean como en el juego original, varias por cuadro. |
+| `sin_monton.txt` | El montón de C# vuelve a empezar vacío (unas 400 recolecciones antes del menú). |
+| `sin_locales.txt` | Las cadenas y arreglos de Java no se liberan nunca (~1 MB por partida). |
+| `monton.txt` | Prueba: cada informe de memoria deja `monton_<n>.txt` con los bloques de cada tamaño. |
+| `copias.txt` | Prueba: cuántas copias de zombis tener listas, de 1 a 32. |
+| `sin_auto_resolucion.txt` | La resolución no baja ni sube sola según la carga de la GPU. |
+| `gpu_forzada.txt` | Prueba de lo anterior: finge la GPU al límite hasta el cuadro 1500 y libre después. |
+| `sin_busqueda.txt` | Las búsquedas en la lista de sprites dañados las hace el juego (tirón por disparo). |
+| `sin_filtro_eventos.txt` | Los eventos de recarga del arma se recorren como en el juego (mucha basura para el recolector). |
+| `sin_guardado.txt` | La partida se guarda en el momento de cada golpe recibido, como en el juego. |
+| `sin_gc_calma.txt` | No recolecta basura al empezar el nivel, en pausa ni cuando no queda ningún zombi vivo. |
+| `gc_calma_ya.txt` | Prueba de lo anterior: lo hace con casi nada de basura y cada 2 s, y guarda a los 2 s de un golpe. |
+| `comparar.txt` | Prueba: compara cada búsqueda de sprites con la del juego (`[LOOKUP] … differ`). |
+| `asignaciones.txt` | Prueba: cuánta memoria pide cada método de C# (`[ALLOC]`). Va con `medir.txt`. |
+| `inmortal.txt` | Para pruebas con guion: el jugador no recibe daño. |
+| `limpiar.txt` | Prueba: todos los zombis de la escena mueren una vez por segundo, para llegar al final de los niveles. |
+| `sin_trofeos.txt` | Sin trofeos ni sus contadores. |
+| `sin_reserva.txt` | Sin la reserva de memoria de 22 MB y con el buffer de vértices de 32 MB de vitaGL. |
+| `resolucion.txt` | No va vacío: `960`, `720` (lo normal) o `640`, ancho fijo de la escena (también se cambia jugando, con L + R + Arriba). Apaga el ajuste automático (720, 640 o 560). |
 | `sin_directo.txt` | Vuelve a usar la segunda textura y la copia final a la pantalla. |
 | `traza.txt` | No va vacío: número de cuadro del que se registran todos los dibujos. |
 | `clases.txt` | No va vacío: clases del juego, una por línea; sus campos y métodos van al registro. |

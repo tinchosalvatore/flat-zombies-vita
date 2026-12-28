@@ -21,5 +21,7 @@ extern volatile na_geom_stats na_geom;
 #define NA_GEOM(field, v) ((void)0)
 #endif
 extern volatile na_frame_stats na_stats;
+// medir.txt: timers, samples and the reports every 300 frames. Without it the game runs with none of that: a report took some 30 ms.
+extern int na_measure;
 extern int na_main_thread; // its SceUID, for wait_us
 #endif

@@ -22,6 +22,9 @@
 
 #include "na_modules.h"
 #include "na_tune.h"
+
+void na_lookup_start(void); // na_lookup.c
+void na_alloc_start(void);  // na_alloc.c
 #include "utils/logger.h"
 
 /*
@@ -68,6 +71,8 @@ void so_patch(void) {
     small_command_buffer();
     patient_first_scene();
     na_tune_early();
+    na_lookup_start();
+    na_alloc_start();
     for (int i = 0; i < NA_LIB_COUNT; i++)
         if (na_libs[i].loaded) so_flush_caches(&na_libs[i].mod);
 }
