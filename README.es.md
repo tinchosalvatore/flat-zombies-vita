@@ -154,8 +154,10 @@ dos antes de borrar la carpeta.
 
 ## Apoyar el port
 
-El port es gratis y siempre lo va a ser. Si lo disfrutás y querés apoyar el trabajo que hay detrás, podés hacerlo en
-[GitHub Sponsors](https://github.com/sponsors/tinchosalvatore), desde cualquier país.
+El port es gratis y siempre lo va a ser. Si lo disfrutás y querés apoyar el trabajo que hay detrás, podés hacerlo por:
+
+- **[PayPal](https://paypal.me/tinchosalvatore)**
+- **[GitHub Sponsors](https://github.com/sponsors/tinchosalvatore)**, si tenés cuenta de GitHub
 
 El juego en sí es obra de PaVolDev: podés apoyarlo en [su página de donaciones](https://pavoldev.github.io/donations).
 

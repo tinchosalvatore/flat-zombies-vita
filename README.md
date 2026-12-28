@@ -154,8 +154,11 @@ folder.
 
 ## Support the port
 
-The port is free and always will be. If you enjoy it and want to support the work behind it, you can do so on
-[GitHub Sponsors](https://github.com/sponsors/tinchosalvatore), from any country.
+The port is free and always will be. If you enjoy it and want to support the work behind it, you can do so
+through:
+
+- **[PayPal](https://paypal.me/tinchosalvatore)**
+- **[GitHub Sponsors](https://github.com/sponsors/tinchosalvatore)**, if you have a GitHub account
 
 The game itself is PaVolDev's work: you can support them on [their donations page](https://pavoldev.github.io/donations).
 
