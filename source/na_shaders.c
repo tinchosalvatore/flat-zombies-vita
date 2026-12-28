@@ -10,7 +10,7 @@
  * @brief Unity's GLSL ES 3.00 shaders as GLSL ES 1.00 for vitaGL.
  *
  * Unity 6 only ships "#version 300 es" shaders, produced by hlslcc. Their
- * shape is very regular (see docs/ANALYSE.md), so a line-based rewrite is
+ * shape is very regular (see docs/ninja-arashi/ANALYSE.md), so a line-based rewrite is
  * enough to turn them into the GLSL ES 1.00 dialect vitaGL translates to CG:
  *
  *  - "#version 300 es" goes away.

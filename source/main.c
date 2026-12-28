@@ -275,7 +275,7 @@ int main() {
     sceKernelExitDeleteThread(0);
 }
 
-// Input is not wired up yet (see docs/NOTES.md); the boilerplate thread is unused.
+// Input is not wired up yet (see docs/ninja-arashi/NOTES.md); the boilerplate thread is unused.
 void controls_handler_key(int32_t keycode, ControlsAction action) {}
 void controls_handler_touch(int32_t id, float x, float y, ControlsAction action) {}
 void controls_handler_analog(ControlsStickId which, float x, float y, ControlsAction action) {}

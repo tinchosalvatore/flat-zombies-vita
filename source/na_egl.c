@@ -17,7 +17,7 @@
  * vitaGL has a single GL context. Every context Unity creates maps to it;
  * which thread makes which context current is logged, because a second
  * thread rendering at the same time would need a GL lock (see
- * docs/NOTES.md).
+ * docs/ninja-arashi/NOTES.md).
  */
 
 #include "utils/utils.h"

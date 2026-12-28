@@ -1,7 +1,7 @@
 /*
  * The game's own settings, changed for the Vita's processor. Addresses of 2.0.8; each
  * value is checked before it is written, and each change has a file that
- * leaves it out (README.md), to tell on the console which one does what.
+ * leaves it out (docs/test-files.md), to tell on the console which one does what.
  */
 #include "na_tune.h"
 #include "na_game.h"

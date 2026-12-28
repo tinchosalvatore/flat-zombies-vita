@@ -13,7 +13,7 @@
  * Neither library uses the ARM kuser helpers (checked: no 0xFFFF0FC0 /
  * 0xFFFF0FA0 literals), so unlike older ports nothing needs patching for
  * atomics. Game-specific hooks (input through CrossPlatformInputManager,
- * see docs/NOTES.md) go here.
+ * see docs/ninja-arashi/NOTES.md) go here.
  */
 
 #include <kubridge.h>
