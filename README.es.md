@@ -152,6 +152,13 @@ dos antes de borrar la carpeta.
 - [Rendimiento](docs/es/rendimiento.md): qué lo frenaba y qué se hizo.
 - [Archivos de prueba](docs/es/archivos-de-prueba.md): interruptores para medir y buscar errores.
 
+## Apoyar el port
+
+El port es gratis y siempre lo va a ser. Si lo disfrutás y querés apoyar el trabajo que hay detrás, podés hacerlo en
+[GitHub Sponsors](https://github.com/sponsors/tinchosalvatore), desde cualquier país.
+
+El juego en sí es obra de PaVolDev: podés apoyarlo en [su página de donaciones](https://pavoldev.github.io/donations).
+
 ## Créditos
 
 - **[PaVolDev](https://pavoldev.github.io/games)**, creador de Flat Zombies. Si te gusta el juego,

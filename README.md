@@ -152,6 +152,13 @@ folder.
 - [Performance](docs/performance.md): what slowed it down and what was done about it.
 - [Test files](docs/test-files.md): switches for measuring and finding bugs.
 
+## Support the port
+
+The port is free and always will be. If you enjoy it and want to support the work behind it, you can do so on
+[GitHub Sponsors](https://github.com/sponsors/tinchosalvatore), from any country.
+
+The game itself is PaVolDev's work: you can support them on [their donations page](https://pavoldev.github.io/donations).
+
 ## Credits
 
 - **[PaVolDev](https://pavoldev.github.io/games)**, creator of Flat Zombies. If you like the game,
